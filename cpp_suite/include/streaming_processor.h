@@ -26,6 +26,9 @@ struct StreamingResults {
     double elapsed_processing_time_s = 0.0;
     double throughput_mb_s = 0.0;
     uint64_t file_size_bytes = 0;
+    std::string compute_backend = "CPU AVX2";
+    std::string compute_device = "CPU";
+    bool used_gpu = false;
 };
 
 // Progress callback: (percent_0_to_100, current_mb_s, eta_seconds)

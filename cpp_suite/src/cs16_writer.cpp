@@ -62,7 +62,8 @@ std::string Cs16Writer::start_recording(
     float gain_db,
     bool bias_tee,
     const std::string& custom_filepath,
-    double max_duration_s
+    double max_duration_s,
+    const astro::HardwarePassbandReference* bg_ref
 ) {
     std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     if (is_recording_.load(std::memory_order_acquire)) {
@@ -90,7 +91,11 @@ std::string Cs16Writer::start_recording(
     device_name_ = device_name;
     gain_db_ = gain_db;
     bias_tee_ = bias_tee;
-    max_duration_s_ = max_duration_s;
+    {
+        std::lock_guard<std::mutex> lock(path_mutex_);
+        max_duration_s_ = max_duration_s;
+    }
+    attached_bg_ref_ = (bg_ref && bg_ref->valid) ? *bg_ref : astro::HardwarePassbandReference{};
     iso_start_timestamp_ = format_iso_now();
 
     std::string path_to_use;
@@ -191,8 +196,15 @@ void Cs16Writer::finalize_sidecars(double duration_s) {
         }
         fs::path base = p.parent_path() / p.stem();
         const std::string base_utf8 = astro_fs::path_to_utf8(base);
+        std::string bgcal_filename;
+        if (attached_bg_ref_.valid && !attached_bg_ref_.norm_gain_linear.empty()) {
+            const std::string bgcal_path = base_utf8 + ".bgcal.json";
+            if (write_bgcal_json(bgcal_path)) {
+                bgcal_filename = astro_fs::path_to_utf8(astro_fs::utf8_path(bgcal_path).filename());
+            }
+        }
         write_accompanied_txt(base_utf8 + ".txt", duration_s);
-        write_sidecar_json(base_utf8 + ".json", duration_s);
+        write_sidecar_json(base_utf8 + ".json", duration_s, bgcal_filename);
     }
 }
 
@@ -464,17 +476,17 @@ void Cs16Writer::write_accompanied_txt(const std::string& txt_path, double durat
     double passband_max_mhz = (fc_hz + fs_hz / 2.0) / 1e6;
 
     std::string offset_desc;
-    if (std::abs(offset_khz) < 50.0) {
+    if (std::abs(offset_khz) < 190.0) {
         std::ostringstream ss;
         ss.imbue(std::locale::classic());
         ss << std::showpos << std::fixed << std::setprecision(2) << offset_khz
-           << " kHz from HI rest (LO DC notch lies near the HI window)";
+           << " kHz from HI rest (LO DC notch lies within +/-190 kHz HI protection window)";
         offset_desc = ss.str();
     } else {
         std::ostringstream ss;
         ss.imbue(std::locale::classic());
         ss << std::showpos << std::fixed << std::setprecision(2) << offset_khz
-           << " kHz from HI rest (LO DC spike is clear of the HI rest window)";
+           << " kHz from HI rest (LO DC spike is clear of +/-190 kHz HI rest window)";
         offset_desc = ss.str();
     }
 
@@ -524,7 +536,51 @@ void Cs16Writer::write_accompanied_txt(const std::string& txt_path, double durat
     f.close();
 }
 
-void Cs16Writer::write_sidecar_json(const std::string& json_path, double duration_s) {
+bool Cs16Writer::write_bgcal_json(const std::string& bgcal_path) const {
+    if (!attached_bg_ref_.valid || attached_bg_ref_.norm_gain_linear.empty()) {
+        return false;
+    }
+    std::ofstream f(astro_fs::utf8_path(bgcal_path));
+    if (!f.is_open()) return false;
+    f.imbue(std::locale::classic());
+
+    const size_t n = attached_bg_ref_.norm_gain_linear.size();
+    const double safe_gain = std::isfinite(attached_bg_ref_.gain_db) ? static_cast<double>(attached_bg_ref_.gain_db) : 0.0;
+    const double safe_integ = (std::isfinite(attached_bg_ref_.integration_s) && attached_bg_ref_.integration_s >= 0.0)
+        ? attached_bg_ref_.integration_s : 0.0;
+
+    f << "{\n"
+      << "  \"format\": \"bgcal_v1\",\n"
+      << "  \"source\": \"" << escape_json_str(astro::live_bg_source_to_string(attached_bg_ref_.source)) << "\",\n"
+      << "  \"ref_center_freq_hz\": " << attached_bg_ref_.ref_center_freq_hz << ",\n"
+      << "  \"sample_rate_hz\": " << attached_bg_ref_.sample_rate_hz << ",\n"
+      << std::fixed << std::setprecision(2)
+      << "  \"gain_db\": " << safe_gain << ",\n"
+      << "  \"auto_gain\": " << (attached_bg_ref_.auto_gain ? "true" : "false") << ",\n"
+      << "  \"bias_tee\": " << (attached_bg_ref_.bias_tee ? "true" : "false") << ",\n"
+      << "  \"fft_size\": " << n << ",\n"
+      << std::setprecision(3)
+      << "  \"integration_s\": " << safe_integ << ",\n"
+      << "  \"timestamp\": \"" << escape_json_str(attached_bg_ref_.timestamp_iso) << "\",\n"
+      << "  \"norm_gain_linear\": [\n    ";
+
+    f << std::setprecision(7);
+    for (size_t i = 0; i < n; ++i) {
+        double v = attached_bg_ref_.norm_gain_linear[i];
+        if (!std::isfinite(v) || v <= 0.0) v = 1.0;
+        if (i > 0) {
+            f << (((i % 8) == 0) ? ",\n    " : ", ");
+        }
+        f << v;
+    }
+    f << "\n  ]\n}\n";
+    f.flush();
+    const bool ok = f.good();
+    f.close();
+    return ok && !f.fail();
+}
+
+void Cs16Writer::write_sidecar_json(const std::string& json_path, double duration_s, const std::string& bgcal_filename) {
     std::ofstream f(astro_fs::utf8_path(json_path));
     if (!f.is_open()) return;
     f.imbue(std::locale::classic());
@@ -559,8 +615,23 @@ void Cs16Writer::write_sidecar_json(const std::string& json_path, double duratio
       << std::setprecision(1)
       << "  \"gain_db\": " << gain_db_ << ",\n"
       << "  \"bias_tee\": " << (bias_tee_ ? "true" : "false") << ",\n"
-      << "  \"file_path\": \"" << escape_json_str(clean_path) << "\"\n"
-      << "}\n";
+      << "  \"file_path\": \"" << escape_json_str(clean_path) << "\"";
+
+    if (!bgcal_filename.empty() && attached_bg_ref_.valid) {
+        const double safe_integ = (std::isfinite(attached_bg_ref_.integration_s) && attached_bg_ref_.integration_s >= 0.0)
+            ? attached_bg_ref_.integration_s : 0.0;
+        f << ",\n"
+          << "  \"background_calibration\": {\n"
+          << "    \"ref_spectrum_file\": \"" << escape_json_str(bgcal_filename) << "\",\n"
+          << "    \"ref_center_freq_hz\": " << attached_bg_ref_.ref_center_freq_hz << ",\n"
+          << std::fixed << std::setprecision(3)
+          << "    \"integration_s\": " << safe_integ << ",\n"
+          << "    \"source\": \"" << escape_json_str(astro::live_bg_source_to_string(attached_bg_ref_.source)) << "\"\n"
+          << "  }\n";
+    } else {
+        f << "\n";
+    }
+    f << "}\n";
     f.flush();
     f.close();
 }
@@ -568,17 +639,20 @@ void Cs16Writer::write_sidecar_json(const std::string& json_path, double duratio
 RecordingStats Cs16Writer::get_stats() {
     RecordingStats s;
     const bool rec = is_recording_.load(std::memory_order_acquire);
-    s.status = rec ? "RECORDING" : "IDLE";
+    s.status = rec ? "Recording" : "Idle";
     s.io_error = io_error_.load(std::memory_order_acquire);
 
     std::string cur_path;
     std::chrono::steady_clock::time_point st;
+    double max_dur = 0.0;
     {
         std::lock_guard<std::mutex> lock(path_mutex_);
         cur_path = current_filepath_;
         st = start_time_;
+        max_dur = max_duration_s_;
     }
 
+    s.max_duration_s = max_dur;
     s.filename = cur_path.empty() ? "None" : astro_fs::path_to_utf8(astro_fs::utf8_path(cur_path).filename());
     s.full_path = cur_path;
     s.bytes_written = bytes_written_.load();

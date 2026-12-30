@@ -8,8 +8,11 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <d3d11.h>
+#include <dxgi.h>
 #include <tchar.h>
 #include <algorithm>
+#include <cmath>
+#include <string>
 
 #include "../lib/imgui/imgui.h"
 #include "../lib/imgui/imgui_impl_win32.h"
@@ -62,6 +65,9 @@ static IDXGISwapChain* g_pSwapChain = nullptr;
 static ID3D11RenderTargetView* g_mainRenderTargetView = nullptr;
 static UINT g_ResizeWidth = 0, g_ResizeHeight = 0;
 static float g_PendingDpiScale = 0.0f;
+static AppGui* g_AppGui = nullptr;
+static std::string g_Dx11AdapterName = "DirectX 11";
+static bool g_Dx11IsWarp = false;
 
 static bool CreateRenderTarget() {
     if (!g_pSwapChain || !g_pd3dDevice) return false;
@@ -109,12 +115,14 @@ static bool CreateDeviceD3D(HWND hWnd) {
         D3D_FEATURE_LEVEL_10_0,
     };
 
+    bool used_warp = false;
     HRESULT res = D3D11CreateDeviceAndSwapChain(
         nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, createDeviceFlags,
         featureLevelArray, 2, D3D11_SDK_VERSION, &sd, &g_pSwapChain,
         &g_pd3dDevice, &featureLevel, &g_pd3dDeviceContext
     );
-    if (res == DXGI_ERROR_UNSUPPORTED) {
+    if (FAILED(res)) {
+        used_warp = true;
         res = D3D11CreateDeviceAndSwapChain(
             nullptr, D3D_DRIVER_TYPE_WARP, nullptr, createDeviceFlags,
             featureLevelArray, 2, D3D11_SDK_VERSION, &sd, &g_pSwapChain,
@@ -122,6 +130,31 @@ static bool CreateDeviceD3D(HWND hWnd) {
         );
     }
     if (FAILED(res)) return false;
+
+    g_Dx11IsWarp = used_warp;
+    g_Dx11AdapterName = used_warp ? "Microsoft Basic Render Driver (WARP)" : "DirectX 11";
+    if (g_pd3dDevice) {
+        IDXGIDevice* dxgi_device = nullptr;
+        if (SUCCEEDED(g_pd3dDevice->QueryInterface(IID_PPV_ARGS(&dxgi_device))) && dxgi_device) {
+            IDXGIAdapter* dxgi_adapter = nullptr;
+            if (SUCCEEDED(dxgi_device->GetAdapter(&dxgi_adapter)) && dxgi_adapter) {
+                DXGI_ADAPTER_DESC desc = {};
+                if (SUCCEEDED(dxgi_adapter->GetDesc(&desc))) {
+                    desc.Description[127] = L'\0';
+                    std::string adapter_utf8 = ui_obs::win_fs::wide_to_utf8(desc.Description);
+                    if (!adapter_utf8.empty()) {
+                        g_Dx11AdapterName = std::move(adapter_utf8);
+                    }
+                    // Detect Microsoft Basic Render Driver (WARP) by PCI vendor/device IDs as well
+                    if (desc.VendorId == 0x1414u && desc.DeviceId == 0x008Cu) {
+                        g_Dx11IsWarp = true;
+                    }
+                }
+                dxgi_adapter->Release();
+            }
+            dxgi_device->Release();
+        }
+    }
 
     return CreateRenderTarget();
 }
@@ -138,6 +171,16 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         return true;
 
     switch (msg) {
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lParam);
+            if (mmi) {
+                float dpi = ImGui_ImplWin32_GetDpiScaleForHwnd(hWnd);
+                if (!(dpi >= 0.5f && dpi <= 8.0f)) dpi = 1.0f;
+                mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(960.0f * dpi));
+                mmi->ptMinTrackSize.y = static_cast<LONG>(std::lround(620.0f * dpi));
+            }
+            return 0;
+        }
         case WM_SIZE:
             if (wParam == SIZE_MINIMIZED)
                 return 0;
@@ -160,6 +203,24 @@ static LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                              SWP_NOZORDER | SWP_NOACTIVATE);
             }
             return 0;
+        }
+        case WM_CLOSE: {
+            static bool s_prompting_close = false;
+            if (s_prompting_close) return 0;
+            if (g_AppGui && g_AppGui->is_recording_active()) {
+                s_prompting_close = true;
+                const int choice = MessageBoxW(
+                    hWnd,
+                    L"A CS16 recording is currently in progress.\n\nStop recording and exit Hydrogen?",
+                    L"Hydrogen - Recording Active",
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2
+                );
+                s_prompting_close = false;
+                if (choice != IDYES) {
+                    return 0;
+                }
+            }
+            break;
         }
         case WM_SYSCOMMAND:
             if ((wParam & 0xfff0) == SC_KEYMENU)
@@ -201,6 +262,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         L"Hydrogen \u2014 21cm H I Receiver & Analyzer",
         WS_OVERLAPPEDWINDOW, win_x, win_y, win_w, win_h, nullptr, nullptr, wc.hInstance, nullptr
     );
+    if (!hwnd) {
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        if (bg_brush) DeleteObject(bg_brush);
+        return 1;
+    }
     apply_win32_dark_chrome(hwnd);
 
     if (!CreateDeviceD3D(hwnd)) {
@@ -226,7 +292,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     ImGui::GetStyle().FontScaleDpi = ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd);
 
     AppGui gui;
+    g_AppGui = &gui;
     gui.set_owner_hwnd(hwnd);
+    gui.set_dx11_info(g_Dx11AdapterName, g_Dx11IsWarp);
     gui.init_d3d_resources(g_pd3dDevice);
 
     auto recover_d3d_device = [&]() -> bool {
@@ -237,6 +305,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
             return false;
         }
         ImGui_ImplDX11_Init(g_pd3dDevice, g_pd3dDeviceContext);
+        gui.set_dx11_info(g_Dx11AdapterName, g_Dx11IsWarp);
         gui.init_d3d_resources(g_pd3dDevice);
         return true;
     };
@@ -327,6 +396,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
         }
     }
 
+    g_AppGui = nullptr;
     gui.release_d3d_resources();
 
     ImGui_ImplDX11_Shutdown();
@@ -334,7 +404,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     ImGui::DestroyContext();
 
     CleanupDeviceD3D();
-    DestroyWindow(hwnd);
+    if (IsWindow(hwnd)) DestroyWindow(hwnd);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
     if (bg_brush) DeleteObject(bg_brush);
 

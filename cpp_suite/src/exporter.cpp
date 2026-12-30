@@ -1,4 +1,5 @@
 #include "exporter.h"
+#include "gpu_compute.h"
 #include "plot_renderer.h"
 #include "simd_dsp.h"
 #include "utf8_path.h"
@@ -125,11 +126,13 @@ static inline double safe_num(double v) {
     return std::isfinite(v) ? v : 0.0;
 }
 
-bool Exporter::export_json(
+static bool export_json_impl(
     const AstrophysicalMetrics& metrics,
     const AstroConfig& config,
     const FileMetadata& meta,
-    const std::string& output_path
+    const std::string& output_path,
+    const std::string& compute_backend,
+    const std::string& compute_device
 ) {
     if (output_path.empty()) return false;
     std::filesystem::path p = astro_fs::utf8_path(output_path);
@@ -146,6 +149,14 @@ bool Exporter::export_json(
     std::string clean_source = meta.filepath;
     std::replace(clean_source.begin(), clean_source.end(), '\\', '/');
 
+    std::string backend_str = compute_backend;
+    std::string device_str = compute_device;
+    if (backend_str.empty() || device_str.empty()) {
+        const auto dev_info = GpuComputeEngine::instance().get_device_info();
+        if (backend_str.empty()) backend_str = dev_info.backend_name.empty() ? "CPU AVX2" : dev_info.backend_name;
+        if (device_str.empty()) device_str = dev_info.device_name.empty() ? "CPU" : dev_info.device_name;
+    }
+
     const double bin_res_hz = (config.fft_size > 0) ? (config.sample_rate_hz / static_cast<double>(config.fft_size)) : 0.0;
 
     f << "{\n"
@@ -155,7 +166,9 @@ bool Exporter::export_json(
       << "    \"total_samples\": " << meta.total_samples << ",\n"
       << "    \"duration_seconds\": " << std::fixed << std::setprecision(6) << safe_num(meta.duration_s) << ",\n"
       << "    \"processing_time_seconds\": " << std::fixed << std::setprecision(6) << safe_num(meta.processing_time_s) << ",\n"
-      << "    \"throughput_mb_s\": " << std::fixed << std::setprecision(2) << safe_num(meta.throughput_mb_s) << "\n"
+      << "    \"throughput_mb_s\": " << std::fixed << std::setprecision(2) << safe_num(meta.throughput_mb_s) << ",\n"
+      << "    \"compute_backend\": \"" << escape_json_str(backend_str) << "\",\n"
+      << "    \"compute_device\": \"" << escape_json_str(device_str) << "\"\n"
       << "  },\n"
       << "  \"sdr_settings\": {\n"
       << "    \"center_frequency_hz\": " << std::fixed << std::setprecision(1) << safe_num(config.center_freq_hz) << ",\n"
@@ -203,8 +216,13 @@ bool Exporter::export_json(
       << "    \"peak_power_above_baseline_db\": " << std::setprecision(4) << safe_num(metrics.peak_power_db) << ",\n"
       << "    \"noise_floor_rms_k\": " << std::setprecision(3) << safe_num(metrics.noise_std_k) << ",\n"
       << "    \"noise_floor_rms_db\": " << std::setprecision(4) << safe_num(metrics.noise_std_db) << ",\n"
-      << "    \"thermal_noise_std_k\": " << std::setprecision(4) << safe_num(metrics.thermal_noise_std_k) << ",\n"
-      << "    \"off_line_rms_k\": " << std::setprecision(4) << safe_num(metrics.off_line_rms_k) << ",\n"
+      << "    \"thermal_noise_std_k\": " << std::setprecision(4) << safe_num(metrics.thermal_noise_std_k) << ",\n";
+
+    if (std::isfinite(metrics.radiometer_noise_std_k) && metrics.radiometer_noise_std_k > 0.0) {
+        f << "    \"radiometer_noise_std_k\": " << std::setprecision(4) << metrics.radiometer_noise_std_k << ",\n";
+    }
+
+    f << "    \"off_line_rms_k\": " << std::setprecision(4) << safe_num(metrics.off_line_rms_k) << ",\n"
       << "    \"baseline_sys_error_k\": " << std::setprecision(4) << safe_num(metrics.baseline_sys_error_k) << ",\n"
       << "    \"baseline_quality_ratio\": " << std::setprecision(3) << safe_num(metrics.baseline_quality_ratio) << ",\n"
       << "    \"window_corr_factor\": " << std::setprecision(3) << safe_num(metrics.window_corr_factor) << ",\n"
@@ -221,6 +239,7 @@ bool Exporter::export_json(
       << "    \"equivalent_width_kms\": " << std::setprecision(2) << safe_num(metrics.equivalent_width_kms) << ",\n"
       << "    \"doppler_temp_max_k\": " << std::setprecision(1) << safe_num(metrics.doppler_temp_max_k) << ",\n"
       << "    \"peak_optical_depth\": " << std::setprecision(5) << safe_num(metrics.peak_optical_depth) << ",\n"
+      << "    \"optical_depth_saturated\": " << (metrics.optical_depth_saturated ? "true" : "false") << ",\n"
       << "    \"fit_rmse_k\": " << std::setprecision(4) << safe_num(metrics.gauss_fit.rmse_k) << ",\n"
       << "    \"secondary_component_detected\": " << (metrics.gauss_fit.has_secondary ? "true" : "false") << ",\n"
       << "    \"secondary_amplitude_k\": " << std::setprecision(3) << safe_num(metrics.gauss_fit.amp2_k) << ",\n"
@@ -255,11 +274,22 @@ bool Exporter::export_json(
     return f.good();
 }
 
-bool Exporter::export_summary_text(
+bool Exporter::export_json(
     const AstrophysicalMetrics& metrics,
     const AstroConfig& config,
     const FileMetadata& meta,
     const std::string& output_path
+) {
+    return export_json_impl(metrics, config, meta, output_path, "", "");
+}
+
+static bool export_summary_text_impl(
+    const AstrophysicalMetrics& metrics,
+    const AstroConfig& config,
+    const FileMetadata& meta,
+    const std::string& output_path,
+    const std::string& compute_backend,
+    const std::string& compute_device
 ) {
     if (output_path.empty()) return false;
     std::filesystem::path p = astro_fs::utf8_path(output_path);
@@ -271,6 +301,14 @@ bool Exporter::export_summary_text(
     std::ofstream f(p);
     if (!f.is_open()) return false;
     f.imbue(std::locale::classic());
+
+    std::string backend_str = compute_backend;
+    std::string device_str = compute_device;
+    if (backend_str.empty() || device_str.empty()) {
+        const auto dev_info = GpuComputeEngine::instance().get_device_info();
+        if (backend_str.empty()) backend_str = dev_info.backend_name.empty() ? "CPU AVX2" : dev_info.backend_name;
+        if (device_str.empty()) device_str = dev_info.device_name.empty() ? "CPU" : dev_info.device_name;
+    }
 
     const double dur_s = safe_num(meta.duration_s);
     const double dur_min = dur_s / 60.0;
@@ -311,7 +349,8 @@ bool Exporter::export_summary_text(
       << "Data Format:                CS16 (Interleaved 16-bit Signed Integer I/Q)\n"
       << "Observation Duration:       " << std::setprecision(2) << dur_s << " s (" << dur_min << " min)\n"
       << "Processing Throughput:      " << std::setprecision(1) << safe_num(meta.throughput_mb_s) << " MB/s ("
-      << std::setprecision(2) << safe_num(meta.processing_time_s) << " s)\n\n"
+      << std::setprecision(2) << safe_num(meta.processing_time_s) << " s)\n"
+      << "Compute Backend:            " << backend_str << " (" << device_str << ")\n\n"
       << "2. SDR, DSP & Baseline Configuration\n"
       << "----------------------------------------------------------------------\n"
       << "SDR Center Frequency (LO):  " << std::setprecision(6) << fc_mhz << " MHz\n"
@@ -358,8 +397,13 @@ bool Exporter::export_summary_text(
       << "Peak Relative Power:        " << std::showpos << std::setprecision(3) << safe_num(metrics.peak_power_db) << " dB\n"
       << "Line-Free Noise RMS:        " << std::noshowpos << std::setprecision(3) << safe_num(metrics.noise_std_k) << " K ("
       << std::setprecision(4) << safe_num(metrics.noise_std_db) << " dB)\n"
-      << "Thermal Radiometer RMS:     " << std::setprecision(3) << safe_num(metrics.thermal_noise_std_k) << " K\n"
-      << "Off-Line Residual RMS:      " << std::setprecision(3) << safe_num(metrics.off_line_rms_k)
+      << "Thermal Radiometer RMS:     " << std::setprecision(3) << safe_num(metrics.thermal_noise_std_k) << " K\n";
+
+    if (std::isfinite(metrics.radiometer_noise_std_k) && metrics.radiometer_noise_std_k > 0.0) {
+        f << "Theoretical Radiometer RMS: " << std::setprecision(4) << metrics.radiometer_noise_std_k << " K\n";
+    }
+
+    f << "Off-Line Residual RMS:      " << std::setprecision(3) << safe_num(metrics.off_line_rms_k)
       << " K (Baseline Sys Error: " << safe_num(metrics.baseline_sys_error_k)
       << " K, Quality: " << std::setprecision(2) << safe_num(metrics.baseline_quality_ratio) << "x)\n"
       << "Matched-Filter SNR:         " << std::setprecision(2) << safe_num(metrics.snr_matched) << " sigma (threshold: "
@@ -377,20 +421,34 @@ bool Exporter::export_summary_text(
       << "Velocity Dispersion (sigma): " << std::setprecision(2) << safe_num(metrics.sigma_kms) << " km/s\n"
       << "Max Kinetic Temp (T_k,max): " << std::setprecision(0) << safe_num(metrics.doppler_temp_max_k) << " K\n"
       << "Peak Optical Depth (tau):   " << std::setprecision(4) << safe_num(metrics.peak_optical_depth)
-      << " (at T_spin = " << std::setprecision(0) << safe_num(config.spin_temp_k) << " K)\n"
+      << " (at T_spin = " << std::setprecision(0) << safe_num(config.spin_temp_k) << " K)"
+      << (metrics.optical_depth_saturated ? " [SATURATED - lower bound]" : "") << "\n"
       << "Integrated Flux (W):        " << std::setprecision(2) << safe_num(metrics.integrated_flux_k_kms)
       << " +/- " << std::setprecision(2) << safe_num(metrics.integrated_flux_err_k_kms) << " K * km/s\n"
       << "H I Column Density (thin):  " << std::scientific << std::setprecision(3) << safe_num(metrics.column_density_cm2)
       << " +/- " << safe_num(metrics.column_density_err_cm2) << " atoms/cm^2\n"
       << "H I Column Density (thick): " << std::scientific << std::setprecision(3) << safe_num(metrics.column_density_thick_cm2)
-      << " atoms/cm^2\n\n"
+      << " atoms/cm^2" << (metrics.optical_depth_saturated ? " (lower bound)" : "") << "\n\n"
       << "Notes\n"
       << "----------------------------------------------------------------------\n"
       << "- Velocities are topocentric (Earth-fixed); LSR correction is not applied automatically.\n"
       << "- Temperatures scale linearly with the assumed system temperature T_sys.\n";
 
+    if (metrics.optical_depth_saturated) {
+        f << "- Optical depth saturated (T_peak >= 0.98 * (T_spin - T_bg)); tau and optically-thick N_HI are lower bounds.\n";
+    }
+
     f.flush();
     return f.good();
+}
+
+bool Exporter::export_summary_text(
+    const AstrophysicalMetrics& metrics,
+    const AstroConfig& config,
+    const FileMetadata& meta,
+    const std::string& output_path
+) {
+    return export_summary_text_impl(metrics, config, meta, output_path, "", "");
 }
 
 bool Exporter::export_all_artifacts(
@@ -460,8 +518,8 @@ bool Exporter::export_all_artifacts(
 
     bool ok = true;
     ok &= export_csv(stream_res.freq_hz, stream_res.freq_mhz, vel_kms, raw_power, baseline_power, calibrated_k, calibrated_db, csv_path);
-    ok &= export_summary_text(metrics, config, meta, txt_path);
-    ok &= export_json(metrics, config, meta, json_path);
+    ok &= export_summary_text_impl(metrics, config, meta, txt_path, stream_res.compute_backend, stream_res.compute_device);
+    ok &= export_json_impl(metrics, config, meta, json_path, stream_res.compute_backend, stream_res.compute_device);
 
     ok &= f1.get();
     ok &= f2.get();

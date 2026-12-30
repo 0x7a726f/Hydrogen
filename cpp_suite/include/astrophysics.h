@@ -78,8 +78,9 @@ struct AstrophysicalMetrics {
     double sigma_kms = 0.0;
 
     // Derived 21-cm physical & kinematic metrics
-    double doppler_temp_max_k = 0.0;       // Upper-bound kinetic temperature T_k,max = 21.855 * FWHM^2 [K]
-    double peak_optical_depth = 0.0;       // Peak optical depth tau_max = -ln(1 - T_peak / T_spin)
+    double doppler_temp_max_k = 0.0;       // Upper-bound kinetic temperature T_k,max = 21.859 * FWHM^2 [K]
+    double peak_optical_depth = 0.0;       // Peak optical depth tau_max = -ln(1 - T_peak / (T_spin - T_bg))
+    bool optical_depth_saturated = false;  // True when T_peak >= 0.98 * (T_spin - T_bg); tau/N_HI,thick are lower bounds
     double column_density_thick_cm2 = 0.0; // Optically-thick corrected column density N_HI,thick [atoms/cm^2]
     double equivalent_width_kms = 0.0;     // Equivalent width W_eq = int(T_B dv) / T_peak [km/s]
     double w50_kms = 0.0;                  // Full velocity width at 50% peak intensity [km/s]
@@ -87,10 +88,11 @@ struct AstrophysicalMetrics {
 
     // Thermal vs baseline-quality & matched-filter detection telemetry
     double thermal_noise_std_k = 0.0;      // Lag-6 diff MAD radiometer thermal RMS [K]
+    double radiometer_noise_std_k = 0.0;   // Theoretical radiometer floor T_sys / sqrt(G_Welch * df * t_int) [K]
     double off_line_rms_k = 0.0;           // Total off-line residual RMS [K]
     double baseline_sys_error_k = 0.0;     // Excess coherent baseline ripple error sqrt(max(0, off^2 - therm^2)) [K]
     double baseline_quality_ratio = 1.0;   // off_line_rms_k / thermal_noise_std_k (~1.0 = flat/thermal)
-    double window_corr_factor = 1.0;       // Window bin-correlation factor F_corr (1.94 Hann, 2.35 Blackman)
+    double window_corr_factor = 1.0;       // Window bin-correlation factor F_corr (Welch-aware)
     double peak_temp_smoothed_k = 0.0;     // Matched-filter / smoothed peak temperature [K]
     double peak_vel_smoothed_kms = 0.0;    // Matched-filter / smoothed peak velocity [km/s]
     double snr_single_bin = 0.0;           // Raw single-bin peak / noise_std_k
@@ -109,7 +111,7 @@ struct AstrophysicalMetrics {
 
 class Astrophysics {
 public:
-    // Convert frequency array (Hz) to Topocentric Doppler Radial Velocity in km/s:
+    // Convert frequency array (Hz) to Topocentric Doppler Radial Velocity in km/s (IAU Radio):
     // v = c * (f_rest - f) / f_rest
     static std::vector<double> compute_doppler_velocity(const std::vector<double>& freqs_hz);
 
@@ -141,7 +143,10 @@ public:
         const std::vector<double>& calibrated_k,
         const std::vector<double>& calibrated_db,
         const AstroConfig& config,
-        const std::vector<uint8_t>* effective_passband_mask = nullptr
+        const std::vector<uint8_t>* effective_passband_mask = nullptr,
+        const std::vector<uint8_t>* effective_hi_mask = nullptr,
+        const std::vector<uint8_t>* flagged_mask = nullptr,
+        double integration_time_s = 0.0
     );
 };
 

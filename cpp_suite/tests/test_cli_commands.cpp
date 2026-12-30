@@ -322,6 +322,21 @@ int main() {
         ASSERT_TRUE(std::filesystem::exists(auto_rec_file), "Auto-detected record created binary");
     }
 
+    // -----------------------------------------------------------------------
+    // TEST 7: GPU Compute Probe Subcommand (gpu-info)
+    // -----------------------------------------------------------------------
+    std::cout << "\n[Test 7] Testing gpu-info Subcommand...\n";
+    {
+        auto res_gpu = run_cli("gpu-info");
+        ASSERT_EQ(res_gpu.exit_code, 0, "CLI gpu-info exits with code 0");
+        ASSERT_TRUE(res_gpu.output.find("Hydrogen GPU Compute Probe Report") != std::string::npos,
+                    "gpu-info prints probe report banner");
+        ASSERT_TRUE(res_gpu.output.find("CUDA") != std::string::npos &&
+                    res_gpu.output.find("Direct3D 11") != std::string::npos &&
+                    res_gpu.output.find("OpenCL") != std::string::npos,
+                    "gpu-info reports CUDA, Direct3D 11, and OpenCL probe status");
+    }
+
     // Cleanup
     std::filesystem::remove_all(test_dir, ec);
     std::filesystem::remove_all(out_dir, ec);

@@ -28,6 +28,7 @@
 #include "baseline_fitter.h"
 #include "astrophysics.h"
 #include "exporter.h"
+#include "gpu_compute.h"
 #include "utf8_path.h"
 #include <exception>
 
@@ -82,11 +83,20 @@ static bool has_cs16_extension(const std::string& path) {
     return tail == ".cs16";
 }
 
+static bool has_json_extension(const std::string& path) {
+    if (path.size() < 5) return false;
+    std::string tail = path.substr(path.size() - 5);
+    std::transform(tail.begin(), tail.end(), tail.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return tail == ".json";
+}
+
 static void print_help(const char* prog) {
     std::cout << "Hydrogen Line (21 cm) SDR & Astrophysics Suite CLI\n\n"
               << "Usage:\n"
-              << "  " << prog << " record  [options]   Record raw CS16 IQ samples from SDR\n"
-              << "  " << prog << " analyze [options]   Analyze CS16 file and export calibrated outputs\n\n"
+              << "  " << prog << " record   [options]  Record raw CS16 IQ samples from SDR\n"
+              << "  " << prog << " analyze  [options]  Analyze CS16 file and export calibrated outputs\n"
+              << "  " << prog << " gpu-info            Probe available GPU compute backends (CUDA/D3D11/OpenCL)\n\n"
               << "Record Options:\n"
               << "  --fc <freq>               Center LO frequency (e.g. 1420.5M, 1420500000)\n"
               << "  --fs <rate>               Sample rate (e.g. 2.4M, 2.4, 2400000)\n"
@@ -105,8 +115,12 @@ static void print_help(const char* prog) {
               << "  -n, --fft-size <bins>     FFT channels (even, >= 64; default: 8192)\n"
               << "  -d, -t, --duration <sec>  Max duration in seconds to process (default: entire file)\n"
               << "  --window <type>           Spectral window: blackman, hann, blackman_harris\n"
-              << "  --baseline <method>       Baseline model: ripple_filter, als, poly, savitzky_golay, standing_wave\n"
+              << "  --baseline <method>       Baseline model: auto (default), ripple_filter, als, poly, savitzky_golay, standing_wave\n"
               << "  --line-method <method>    Line model: gaussian_ls, double_gaussian, triple_gaussian, voigt, gauss_hermite, moments, busy_function\n"
+              << "  --gpu <backend>           Compute backend: auto, cuda, d3d11, d3d11_warp, opencl, opencl_any, cpu\n"
+              << "  --no-gpu                  Disable GPU compute offload (CPU AVX2/KissFFT only)\n"
+              << "  --ref <path>              Passband reference file (.bgcal.json or OFF-source .cs16)\n"
+              << "  --no-auto-ref             Disable automatic sidecar/sibling reference discovery\n"
               << "  --tsys <Kelvin>           Assumed system noise temperature (default: 100.0 K)\n"
               << "  --spin-temp <Kelvin>      Assumed H I spin temperature for optical depth (default: 150.0 K)\n"
               << "  --hi-window-khz <kHz>     H I protection half-width in kHz (default: 190.0)\n"
@@ -124,7 +138,8 @@ static void print_help(const char* prog) {
               << "  -q, --quiet               Suppress progress bar and verbose status output\n\n"
               << "Examples:\n"
               << "  " << prog << " record --fc 1420.5M --fs 2.4M --duration 60 -o capture.cs16\n"
-              << "  " << prog << " analyze capture.cs16 -o output\n";
+              << "  " << prog << " analyze capture.cs16 -o output\n"
+              << "  " << prog << " gpu-info\n";
 }
 
 int run_record(int argc, char* argv[], int start_idx) {
@@ -421,13 +436,40 @@ int run_analyze(int argc, char* argv[], int start_idx) {
                 return 1;
             }
             std::string b_str = argv[++i];
-            BaselineMethod bm = BaselineMethod::RippleFilter;
+            BaselineMethod bm = BaselineMethod::Auto;
             if (!try_parse_baseline_method(b_str, bm)) {
                 std::cerr << "Error: Unrecognized --baseline method '" << b_str
-                          << "' (expected: ripple_filter, als, poly, savitzky_golay, standing_wave).\n";
+                          << "' (expected: auto, ripple_filter, als, poly, savitzky_golay, standing_wave).\n";
                 return 1;
             }
             config.baseline_method = bm;
+        } else if (arg == "--gpu") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: Missing value for " << arg << "\n";
+                return 1;
+            }
+            std::string g_str = argv[++i];
+            GpuBackendPreference gp = GpuBackendPreference::Auto;
+            if (!try_parse_gpu_backend(g_str, gp)) {
+                std::cerr << "Error: Unrecognized --gpu backend '" << g_str
+                          << "' (expected: auto, cuda, d3d11, d3d11_warp, opencl, opencl_any, cpu).\n";
+                return 1;
+            }
+            config.gpu_backend = gp;
+        } else if (arg == "--no-gpu") {
+            config.gpu_backend = GpuBackendPreference::Cpu;
+        } else if (arg == "--ref" || arg == "--reference") {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: Missing value for " << arg << "\n";
+                return 1;
+            }
+            config.reference_filepath = argv[++i];
+            if (config.reference_filepath.empty()) {
+                std::cerr << "Error: Reference path for " << arg << " cannot be empty.\n";
+                return 1;
+            }
+        } else if (arg == "--no-auto-ref") {
+            config.auto_use_reference = false;
         } else if (arg == "--line-method" || arg == "--fit") {
             if (i + 1 >= argc) {
                 std::cerr << "Error: Missing value for " << arg << "\n";
@@ -640,6 +682,17 @@ int run_analyze(int argc, char* argv[], int start_idx) {
             std::cerr << "Error: Specified path is not a regular file: " << filepath << "\n";
             return 1;
         }
+        if (!config.reference_filepath.empty()) {
+            const std::filesystem::path rpath = astro_fs::utf8_path(config.reference_filepath);
+            if (!std::filesystem::exists(rpath, ec)) {
+                std::cerr << "Error: Specified reference file does not exist: " << config.reference_filepath << "\n";
+                return 1;
+            }
+            if (!std::filesystem::is_regular_file(rpath, ec)) {
+                std::cerr << "Error: Specified reference path is not a regular file: " << config.reference_filepath << "\n";
+                return 1;
+            }
+        }
     }
 
     // Auto-detect and parse sidecar
@@ -666,6 +719,7 @@ int run_analyze(int argc, char* argv[], int start_idx) {
                   << "  Center LO:         " << (config.center_freq_hz / 1e6) << " MHz\n"
                   << "  Sample Rate:       " << (config.sample_rate_hz / 1e6) << " MSPS\n"
                   << "  FFT Channels:      " << config.fft_size << " (" << window_type_to_string(config.window) << ")\n"
+                  << "  Compute Backend:   " << gpu_backend_pref_to_string(config.gpu_backend) << "\n"
                   << "  Baseline Method:   " << baseline_method_to_string(config.baseline_method) << "\n"
                   << "  Line Model:        " << line_analysis_method_to_string(config.line_method) << "\n"
                   << "  System Temp Tsys:  " << config.system_temp_k << " K\n"
@@ -698,7 +752,8 @@ int run_analyze(int argc, char* argv[], int start_idx) {
     if (!quiet) {
         std::cout << "\nProcessed " << stream.total_samples << " complex samples in "
                   << std::fixed << std::setprecision(2) << stream.elapsed_processing_time_s << "s ("
-                  << stream.throughput_mb_s << " MB/s)\n";
+                  << stream.throughput_mb_s << " MB/s) via "
+                  << stream.compute_backend << " [" << stream.compute_device << "]\n";
     }
 
     // 2. DC Notch Excision
@@ -710,56 +765,182 @@ int run_analyze(int argc, char* argv[], int start_idx) {
         return 130;
     }
 
-    // 3. RFI Mitigation
+    // 3. Usable Passband Detection (prior to RFI mitigation)
+    std::vector<uint8_t> pb_mask;
+    int e_l = 0, e_r = 0;
+    BaselineFitter::detect_usable_passband(dc_clean, stream.freq_mhz, config, pb_mask, e_l, e_r);
+
+    // 4. RFI Mitigation (mask-aware, reporting excised bins)
     if (!quiet) std::cout << "--> Mitigating RFI spikes...\n";
     int num_rfi = 0;
-    std::vector<double> rfi_clean = RFIFilter::mitigate(dc_clean, stream.freq_mhz, config, num_rfi);
-    if (g_interrupted.load()) {
-        std::cerr << "\nAnalysis interrupted by user.\n";
-        return 130;
-    }
-
-    // 4. Baseline Modeling
-    if (!quiet) std::cout << "--> Fitting baseline passband (" << baseline_method_to_string(config.baseline_method) << ")...\n";
-    BaselineResults baseline = BaselineFitter::fit(rfi_clean, stream.freq_mhz, config);
-    if (g_interrupted.load()) {
-        std::cerr << "\nAnalysis interrupted by user.\n";
-        return 130;
-    }
-
-    // 5. Scientific Calibration
-    if (!quiet) std::cout << "--> Calibrating to Kelvin and computing Doppler velocities...\n";
-    size_t nfft = stream.freq_mhz.size();
-    std::vector<double> cal_k(nfft);
-    std::vector<double> cal_db(nfft);
-    std::vector<double> v_kms = Astrophysics::compute_doppler_velocity(stream.freq_hz);
-
-    for (size_t i = 0; i < nfft; ++i) {
-        double base_safe = std::max(1e-12, baseline.baseline_power[i]);
-        cal_k[i] = config.system_temp_k * (rfi_clean[i] - baseline.baseline_power[i]) / base_safe;
-        cal_db[i] = 10.0 * std::log10(std::max(1e-6, rfi_clean[i] / base_safe));
-    }
-
-    double slope = 0.0, intercept = 0.0;
-    const std::vector<uint8_t>* pb_mask_ptr = baseline.effective_passband_mask.empty()
-        ? nullptr : &baseline.effective_passband_mask;
-    BaselineFitter::refine_local(v_kms, cal_k, cal_db, config, slope, intercept, pb_mask_ptr);
-    if (g_interrupted.load()) {
-        std::cerr << "\nAnalysis interrupted by user.\n";
-        return 130;
-    }
-
-    // 6. Astrophysics Metrics & Line Curve Fit
-    if (!quiet) std::cout << "--> Computing astrophysical metrics and line model (" << line_analysis_method_to_string(config.line_method) << ")...\n";
-    AstrophysicalMetrics metrics = Astrophysics::calculate_metrics(
-        stream.freq_mhz, v_kms, cal_k, cal_db, config, pb_mask_ptr
+    std::vector<uint8_t> rfi_mask;
+    std::vector<double> rfi_clean = RFIFilter::mitigate(
+        dc_clean, stream.freq_mhz, config, num_rfi, &pb_mask, true, &rfi_mask
     );
     if (g_interrupted.load()) {
         std::cerr << "\nAnalysis interrupted by user.\n";
         return 130;
     }
 
-    // 7. Structured Export
+    // Combine DC notch and RFI masks into downstream exclusion mask
+    const size_t nfft = stream.freq_mhz.size();
+    std::vector<uint8_t> excluded_mask(nfft, 0);
+    if (dc_info.excised_mask.size() == nfft) {
+        for (size_t i = 0; i < nfft; ++i) {
+            if (dc_info.excised_mask[i]) excluded_mask[i] = 1;
+        }
+    }
+    if (rfi_mask.size() == nfft) {
+        for (size_t i = 0; i < nfft; ++i) {
+            if (rfi_mask[i]) excluded_mask[i] = 1;
+        }
+    }
+
+    // 5. Baseline Modeling (with optional explicit, sidecar, or sibling OFF-source reference calibration)
+    std::string resolved_ref_path;
+    {
+        std::error_code ref_ec;
+        auto exists_regular = [&](const std::string& p) -> bool {
+            if (p.empty()) return false;
+            const auto fp = astro_fs::utf8_path(p);
+            return std::filesystem::exists(fp, ref_ec) && !ref_ec &&
+                   std::filesystem::is_regular_file(fp, ref_ec) && !ref_ec;
+        };
+
+        if (!config.reference_filepath.empty()) {
+            resolved_ref_path = config.reference_filepath;
+        } else if (config.auto_use_reference) {
+            if (exists_regular(sidecar.bg_ref_spectrum_path)) {
+                resolved_ref_path = sidecar.bg_ref_spectrum_path;
+            } else if (exists_regular(sidecar.bg_ref_cs16_path)) {
+                resolved_ref_path = sidecar.bg_ref_cs16_path;
+            } else {
+                const std::string sibling = SidecarReader::find_matching_reference_cs16(filepath, sidecar);
+                if (exists_regular(sibling)) {
+                    resolved_ref_path = sibling;
+                }
+            }
+        }
+    }
+
+    if (!quiet) {
+        std::cout << "--> Fitting baseline passband (" << baseline_method_to_string(config.baseline_method) << ")";
+        if (!resolved_ref_path.empty()) {
+            std::cout << " with reference: " << resolved_ref_path;
+        }
+        std::cout << "...\n";
+    }
+
+    BaselineResults baseline;
+    bool ran_ref_fit = false;
+
+    if (!resolved_ref_path.empty()) {
+        if (has_json_extension(resolved_ref_path)) {
+            HardwarePassbandReference bg_ref;
+            if (SidecarReader::load_bgcal_json(resolved_ref_path, bg_ref) && bg_ref.valid) {
+                const bool sr_ok = (bg_ref.sample_rate_hz == 0) ||
+                    (std::abs(static_cast<double>(bg_ref.sample_rate_hz) - config.sample_rate_hz) <= 1.0);
+                if (sr_ok) {
+                    const std::vector<double> gain_resampled =
+                        SidecarReader::resample_passband_gain(bg_ref.norm_gain_linear, static_cast<int>(nfft));
+                    baseline = BaselineFitter::fit_with_reference(
+                        rfi_clean, gain_resampled, true, stream.freq_mhz, config, &excluded_mask
+                    );
+                    ran_ref_fit = true;
+                } else if (!quiet) {
+                    std::cout << "  [Reference] Skipped .bgcal.json due to sample rate mismatch ("
+                              << bg_ref.sample_rate_hz << " Hz vs " << config.sample_rate_hz << " Hz).\n";
+                }
+            } else if (!quiet) {
+                std::cout << "  [Reference] Failed to parse reference JSON: " << resolved_ref_path << "\n";
+            }
+        } else if (has_cs16_extension(resolved_ref_path)) {
+            AstroConfig ref_cfg = config;
+            ref_cfg.verbose = false;
+            ObservationMetadata ref_sidecar = SidecarReader::parse(resolved_ref_path);
+            if (ref_sidecar.found_sidecar) {
+                SidecarReader::apply_to_config(ref_sidecar, ref_cfg);
+            }
+            ref_cfg.fft_size = config.fft_size;
+            ref_cfg.window = config.window;
+            ref_cfg.enable_welch_overlap = config.enable_welch_overlap;
+            ref_cfg.gpu_backend = config.gpu_backend;
+
+            StreamingProcessor ref_proc(resolved_ref_path, ref_cfg);
+            ref_proc.set_cancel_token(&g_interrupted);
+            StreamingResults ref_stream = ref_proc.process(nullptr);
+            if (g_interrupted.load()) {
+                std::cerr << "\nAnalysis interrupted by user.\n";
+                return 130;
+            }
+            if (ref_stream.averaged_power.size() == nfft && ref_stream.freq_mhz.size() == nfft) {
+                DCExcisionInfo ref_dc_info;
+                std::vector<double> ref_dc = DCExcision::excise(ref_stream.averaged_power, ref_cfg, ref_dc_info);
+                std::vector<uint8_t> ref_pb;
+                int ref_el = 0, ref_er = 0;
+                BaselineFitter::detect_usable_passband(ref_dc, ref_stream.freq_mhz, ref_cfg, ref_pb, ref_el, ref_er);
+                int ref_rfi = 0;
+                std::vector<double> ref_clean = RFIFilter::mitigate(
+                    ref_dc, ref_stream.freq_mhz, ref_cfg, ref_rfi, &ref_pb, false, nullptr
+                );
+                baseline = BaselineFitter::fit_with_reference(
+                    rfi_clean, ref_clean, false, stream.freq_mhz, config, &excluded_mask
+                );
+                ran_ref_fit = true;
+            }
+        }
+    }
+
+    if (!ran_ref_fit) {
+        baseline = BaselineFitter::fit(rfi_clean, stream.freq_mhz, config, &excluded_mask);
+    }
+
+    if (g_interrupted.load()) {
+        std::cerr << "\nAnalysis interrupted by user.\n";
+        return 130;
+    }
+
+    // 6. Scientific Calibration (1e-30 floor + algebraically consistent Stage-2 local refinement)
+    if (!quiet) std::cout << "--> Calibrating to Kelvin and computing Doppler velocities...\n";
+    std::vector<double> cal_k(nfft);
+    std::vector<double> cal_db(nfft);
+    std::vector<double> v_kms = Astrophysics::compute_doppler_velocity(stream.freq_hz);
+
+    for (size_t i = 0; i < nfft; ++i) {
+        const double base_safe = std::max(1e-30, baseline.baseline_power[i]);
+        const double ratio = std::max(1e-30, rfi_clean[i] / base_safe);
+        cal_k[i] = config.system_temp_k * (rfi_clean[i] - baseline.baseline_power[i]) / base_safe;
+        cal_db[i] = 10.0 * std::log10(ratio);
+    }
+
+    double slope = 0.0, intercept = 0.0;
+    const std::vector<uint8_t>* pb_mask_ptr = baseline.effective_passband_mask.empty()
+        ? nullptr : &baseline.effective_passband_mask;
+    const std::vector<uint8_t>* hi_mask_ptr = baseline.effective_hi_mask.empty()
+        ? nullptr : &baseline.effective_hi_mask;
+    BaselineFitter::refine_local(
+        v_kms, cal_k, cal_db, config, slope, intercept,
+        pb_mask_ptr, hi_mask_ptr,
+        config.baseline_method == BaselineMethod::Auto,
+        &baseline.baseline_power, &baseline.baseline_db
+    );
+    if (g_interrupted.load()) {
+        std::cerr << "\nAnalysis interrupted by user.\n";
+        return 130;
+    }
+
+    // 7. Astrophysics Metrics & Line Curve Fit
+    if (!quiet) std::cout << "--> Computing astrophysical metrics and line model (" << line_analysis_method_to_string(config.line_method) << ")...\n";
+    AstrophysicalMetrics metrics = Astrophysics::calculate_metrics(
+        stream.freq_mhz, v_kms, cal_k, cal_db, config,
+        pb_mask_ptr, hi_mask_ptr, &excluded_mask, stream.total_duration_s
+    );
+    if (g_interrupted.load()) {
+        std::cerr << "\nAnalysis interrupted by user.\n";
+        return 130;
+    }
+
+    // 8. Structured Export
     if (!quiet) std::cout << "--> Exporting analysis results...\n";
     FileMetadata meta;
     meta.filepath = filepath;
@@ -778,10 +959,17 @@ int run_analyze(int argc, char* argv[], int start_idx) {
         return 1;
     }
 
-    // 8. Print Executive Summary
+    // 9. Print Executive Summary
     if (!quiet) {
         std::cout << "\nAstrophysical Results Summary\n"
-                  << "  Detection Status:       " << (metrics.is_detected ? "CONFIRMED" : "NOT DETECTED")
+                  << "  Compute Engine:         " << stream.compute_backend << " (" << stream.compute_device << ")\n";
+        if (!baseline.auto_summary.empty()) {
+            std::cout << "  Baseline Selection:     " << baseline.auto_summary << "\n";
+        }
+        if (!baseline.reference_status.empty()) {
+            std::cout << "  Reference Calibration:  " << baseline.reference_status << "\n";
+        }
+        std::cout << "  Detection Status:       " << (metrics.is_detected ? "CONFIRMED" : "NOT DETECTED")
                   << " (Matched SNR: " << std::fixed << std::setprecision(2) << metrics.snr_matched << " sigma)\n"
                   << std::fixed << std::setprecision(4)
                   << "  Peak Frequency:         " << metrics.peak_freq_mhz << " MHz\n"
@@ -796,15 +984,20 @@ int run_analyze(int argc, char* argv[], int start_idx) {
                   << "  Profile Widths W50/W20: " << metrics.w50_kms << " / " << metrics.w20_kms << " km/s\n"
                   << "  Equivalent Width W_eq:  " << metrics.equivalent_width_kms << " km/s\n"
                   << "  Max Kinetic Temp T_k:   " << std::setprecision(0) << metrics.doppler_temp_max_k << " K\n"
-                  << "  Peak Optical Depth tau: " << std::setprecision(4) << metrics.peak_optical_depth << "\n"
+                  << "  Peak Optical Depth tau: " << std::setprecision(4) << metrics.peak_optical_depth
+                  << (metrics.optical_depth_saturated ? " [SATURATED - lower bound]" : "") << "\n"
                   << std::setprecision(2)
                   << "  Integrated Flux Area:   " << metrics.integrated_flux_k_kms << " +/- "
                   << metrics.integrated_flux_err_k_kms << " K*km/s\n"
                   << "  H I Column Density:     " << std::scientific << metrics.column_density_cm2
                   << " +/- " << metrics.column_density_err_cm2 << " atoms/cm^2 (optically thin)\n"
-                  << "  H I Column (Thick):     " << std::scientific << metrics.column_density_thick_cm2 << " atoms/cm^2\n"
-                  << std::fixed
-                  << "  Output written to:      " << config.output_dir << "/\n";
+                  << "  H I Column (Thick):     " << std::scientific << metrics.column_density_thick_cm2 << " atoms/cm^2"
+                  << (metrics.optical_depth_saturated ? " (lower bound)" : "") << "\n"
+                  << std::fixed;
+        if (metrics.optical_depth_saturated) {
+            std::cout << "  Note:                   Optical depth saturated (T_peak >= 0.98*(T_spin - T_bg)); tau and thick N_HI are lower bounds.\n";
+        }
+        std::cout << "  Output written to:      " << config.output_dir << "/\n";
     }
 
     return 0;
@@ -833,7 +1026,10 @@ int main(int argc, char* argv[]) {
             return 0;
         }
 
-        if (cmd == "record") {
+        if (cmd == "gpu-info" || cmd == "gpu_info" || cmd == "gpuinfo") {
+            std::cout << astro::GpuComputeEngine::probe_all_report();
+            return 0;
+        } else if (cmd == "record") {
             return run_record(argc, argv, 2);
         } else if (cmd == "analyze") {
             return run_analyze(argc, argv, 2);
@@ -862,12 +1058,13 @@ int main(int argc, char* argv[]) {
                     arg == "--hi-window-khz" || arg == "--edge-fraction" || arg == "--line-free-vel" ||
                     arg == "--filter-sigma-khz" || arg == "--als-lambda" || arg == "--als-p" ||
                     arg == "--poly-degree" || arg == "--local-order" || arg == "--window" ||
-                    arg == "--dc-clear-hz" || arg == "--rfi-mad") {
+                    arg == "--dc-clear-hz" || arg == "--rfi-mad" || arg == "--gpu" ||
+                    arg == "--ref" || arg == "--reference") {
                     has_analyze_flag = true;
                     ++i;
                     continue;
                 }
-                if (arg == "--no-auto-skirt") {
+                if (arg == "--no-auto-skirt" || arg == "--no-gpu" || arg == "--no-auto-ref") {
                     has_analyze_flag = true;
                     continue;
                 }

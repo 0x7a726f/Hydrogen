@@ -441,29 +441,148 @@ inline bool SliderIntAccent(const char* label, int* v, int v_min, int v_max,
     return changed;
 }
 
+inline void SetWrappedTooltip(const char* text, float wrap_dp = 310.0f) {
+    if (!text || text[0] == '\0') return;
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(dp(10.0f), dp(7.0f)));
+    if (ImGui::BeginTooltip()) {
+        ImGui::PushTextWrapPos(dp(wrap_dp));
+        ImGui::TextUnformatted(text);
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+    ImGui::PopStyleVar();
+}
+
+inline bool CollapsibleSection(const char* id, const char* label, bool* open,
+                               ImFont* font = nullptr, const char* badge_text = nullptr,
+                               const ImVec4& badge_col = palette::AccentBlue) {
+    if (!open) return false;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 pos = ImGui::GetCursorScreenPos();
+    const float avail_w = std::max(dp(48.0f), ImGui::GetContentRegionAvail().x);
+
+    ImFont* hdr_font = font ? font : ImGui::GetFont();
+    const float hdr_fs = font_dp(12.0f);
+    const char* safe_label = label ? label : "";
+    const ImVec2 lbl_sz = hdr_font->CalcTextSizeA(hdr_fs, FLT_MAX, 0.0f, safe_label);
+
+    const float pad_x = dp(6.0f);
+    const float pad_y = dp(4.0f);
+    const float h = std::max(dp(24.0f), lbl_sz.y + pad_y * 2.0f);
+
+    const char* safe_id = (id && id[0] != '\0') ? id : (safe_label[0] != '\0' ? safe_label : "##CollapsibleSection");
+    const bool clicked = ImGui::InvisibleButton(safe_id, ImVec2(avail_w, h));
+    if (clicked) {
+        *open = !(*open);
+    }
+    const bool hovered = ImGui::IsItemHovered();
+    const bool active = ImGui::IsItemActive();
+    const bool focused = ImGui::IsItemFocused();
+    if (hovered) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    }
+
+    const ImVec2 rmin = pos;
+    const ImVec2 rmax(pos.x + avail_w, pos.y + h);
+    const float mid_y = std::floor(rmin.y + h * 0.5f);
+
+    if (active) {
+        dl->AddRectFilled(rmin, rmax, palette::U32(palette::SurfaceActive, 0.75f), dp(4.0f), ImDrawFlags_RoundAll);
+    } else if (hovered) {
+        dl->AddRectFilled(rmin, rmax, palette::U32(palette::SurfaceHover, 0.58f), dp(4.0f), ImDrawFlags_RoundAll);
+    } else if (*open) {
+        dl->AddRectFilled(rmin, rmax, palette::U32(palette::SurfaceAlt, 0.35f), dp(4.0f), ImDrawFlags_RoundAll);
+    }
+    if (focused) {
+        dl->AddRect(rmin, rmax, palette::U32(palette::AccentBlue, 0.75f), dp(4.0f), 1.0f, ImDrawFlags_RoundAll);
+    }
+
+    // Crisp triangle chevron (right-pointing when collapsed, down-pointing when expanded)
+    const float chev_cx = std::floor(rmin.x + pad_x + dp(4.5f));
+    const float chev_r = dp(3.6f);
+    const ImU32 chev_col = (*open || hovered) ? palette::U32(palette::TextPrimary) : palette::U32(palette::TextMuted);
+    if (*open) {
+        dl->AddTriangleFilled(
+            ImVec2(chev_cx - chev_r, mid_y - chev_r * 0.55f),
+            ImVec2(chev_cx + chev_r, mid_y - chev_r * 0.55f),
+            ImVec2(chev_cx,          mid_y + chev_r * 0.75f),
+            chev_col
+        );
+    } else {
+        dl->AddTriangleFilled(
+            ImVec2(chev_cx - chev_r * 0.55f, mid_y - chev_r),
+            ImVec2(chev_cx + chev_r * 0.75f, mid_y),
+            ImVec2(chev_cx - chev_r * 0.55f, mid_y + chev_r),
+            chev_col
+        );
+    }
+
+    const float lbl_x = std::floor(rmin.x + pad_x + dp(14.0f));
+    const float lbl_y = std::floor(rmin.y + (h - lbl_sz.y) * 0.5f);
+
+    // Optional right-aligned badge pill (e.g. "Modified (2)")
+    float right_limit = rmax.x - pad_x;
+    if (badge_text && badge_text[0] != '\0') {
+        const float bfs = font_dp(10.5f);
+        const ImVec2 bsz = hdr_font->CalcTextSizeA(bfs, FLT_MAX, 0.0f, badge_text);
+        const float bpad_x = dp(6.0f);
+        const float bpad_y = dp(1.5f);
+        const float pill_w = bsz.x + bpad_x * 2.0f;
+        const float pill_h = std::min(h - dp(4.0f), bsz.y + bpad_y * 2.0f);
+        const float pill_x = std::floor(rmax.x - pad_x - pill_w);
+        const float pill_y = std::floor(rmin.y + (h - pill_h) * 0.5f);
+        if (pill_x > lbl_x + dp(24.0f)) {
+            const ImVec2 pmin(pill_x, pill_y);
+            const ImVec2 pmax(pill_x + pill_w, pill_y + pill_h);
+            dl->AddRectFilled(pmin, pmax, palette::U32(badge_col, 0.16f), pill_h * 0.5f, ImDrawFlags_RoundAll);
+            dl->AddRect(pmin, pmax, palette::U32(badge_col, 0.55f), pill_h * 0.5f, 1.0f, ImDrawFlags_RoundAll);
+            dl->AddText(hdr_font, bfs,
+                        ImVec2(std::floor(pill_x + bpad_x), std::floor(pill_y + (pill_h - bsz.y) * 0.5f)),
+                        palette::U32(badge_col), badge_text);
+            right_limit = pill_x - dp(6.0f);
+        }
+    }
+
+    const ImU32 lbl_col = (*open || hovered) ? palette::U32(palette::TextPrimary) : palette::U32(palette::TextMuted);
+    if (lbl_x + lbl_sz.x > right_limit) {
+        dl->PushClipRect(ImVec2(lbl_x, rmin.y), ImVec2(std::max(lbl_x, right_limit), rmax.y), true);
+        dl->AddText(hdr_font, hdr_fs, ImVec2(lbl_x, lbl_y), lbl_col, safe_label);
+        dl->PopClipRect();
+    } else {
+        dl->AddText(hdr_font, hdr_fs, ImVec2(lbl_x, lbl_y), lbl_col, safe_label);
+    }
+
+    return *open;
+}
+
 inline void SectionHeader(ImFont* semibold, const char* title, const ImVec4& accent,
                           const char* badge_text = nullptr, const ImVec4& badge_col = palette::TextMuted) {
     (void)accent;
     ImDrawList* dl = ImGui::GetWindowDrawList();
     const ImVec2 start = ImGui::GetCursorScreenPos();
     const float avail_w = ImGui::GetContentRegionAvail().x;
-    const float line_h = ImGui::GetTextLineHeight();
+    const char* safe_title = title ? title : "";
 
+    float line_h = 0.0f;
+    float title_w = 0.0f;
     {
         ScopedFont f(semibold, 12.5f);
-        ImGui::TextColored(palette::TextPrimary, "%s", title);
+        line_h = ImGui::GetTextLineHeight();
+        title_w = ImGui::CalcTextSize(safe_title).x;
+        ImGui::TextColored(palette::TextPrimary, "%s", safe_title);
     }
 
     if (badge_text && badge_text[0] != '\0') {
         ScopedFont bf(semibold, 11.0f);
         const ImVec2 tsz = ImGui::CalcTextSize(badge_text);
         const float tx = start.x + avail_w - tsz.x;
-        if (tx > start.x + dp(90.0f)) {
-            dl->AddText(ImVec2(tx, start.y + (line_h - tsz.y) * 0.5f), palette::U32(badge_col), badge_text);
+        if (tx > start.x + title_w + dp(8.0f)) {
+            dl->AddText(ImVec2(std::floor(tx), std::floor(start.y + (line_h - tsz.y) * 0.5f)),
+                        palette::U32(badge_col), badge_text);
         }
     }
 
-    const float y = start.y + line_h + dp(3.0f);
+    const float y = std::floor(start.y + line_h + dp(3.0f));
     dl->AddLineH(start.x, start.x + avail_w, y, palette::U32(palette::BorderSubtle), 1.0f);
     ImGui::SetCursorScreenPos(ImVec2(start.x, y + dp(4.0f)));
     ImGui::Dummy(ImVec2(0.0f, 0.0f));
@@ -965,9 +1084,23 @@ inline void plot_apply_pan_x(PlotZoomState& zoom, const PlotInteractConfig& cfg,
     if (cfg.clamp_x) {
         if (nx0 < cfg.bound_xmin) { nx0 = cfg.bound_xmin; nx1 = std::min(cfg.bound_xmax, nx0 + span); }
         if (nx1 > cfg.bound_xmax) { nx1 = cfg.bound_xmax; nx0 = std::max(cfg.bound_xmin, nx1 - span); }
+        nx0 = std::max(cfg.bound_xmin, nx0);
+        nx1 = std::min(cfg.bound_xmax, nx1);
     }
-    zoom.x_min = nx0;
-    zoom.x_max = nx1;
+
+    const double b_span = std::max(1e-9, cfg.bound_xmax - cfg.bound_xmin);
+    const double eps = b_span * 5e-4;
+    const bool def_is_bound = (std::abs(cfg.def_xmin - cfg.bound_xmin) <= b_span * 1e-5) &&
+                              (std::abs(cfg.def_xmax - cfg.bound_xmax) <= b_span * 1e-5);
+    if (cfg.clamp_x && def_is_bound &&
+        nx0 <= cfg.bound_xmin + eps && nx1 >= cfg.bound_xmax - eps) {
+        zoom.x_active = false;
+        zoom.x_min = cfg.def_xmin;
+        zoom.x_max = cfg.def_xmax;
+    } else {
+        zoom.x_min = nx0;
+        zoom.x_max = nx1;
+    }
     zoom.sync_active();
 }
 
@@ -1508,17 +1641,28 @@ inline PlotInteractResult handle_plot_interaction(
                 zoom.box_cur_px = ImVec2(std::clamp(mp.x, plot_min.x, plot_max.x),
                                          std::clamp(mp.y, plot_min.y, plot_max.y));
                 const float dist = std::hypot(mp.x - zoom.rclick_press_px.x, mp.y - zoom.rclick_press_px.y);
-                if (dist >= dp(4.0f)) {
+                if (dist >= dp(8.0f)) {
                     zoom.box_dragging = true;
                 }
             }
         } else {
-            const float dist = std::hypot(mp.x - zoom.rclick_press_px.x, mp.y - zoom.rclick_press_px.y);
-            if (zoom.drag_mode == 4 && zoom.box_dragging) {
-                commit_box_zoom();
-            } else if (dist < dp(4.0f)) {
-                ImGui::OpenPopup(popup_name);
-                res.context_opened_this_frame = true;
+            if (zoom.drag_mode == 4) {
+                zoom.box_cur_px = ImVec2(std::clamp(mp.x, plot_min.x, plot_max.x),
+                                         std::clamp(mp.y, plot_min.y, plot_max.y));
+                const float bw = std::abs(zoom.box_cur_px.x - zoom.box_start_px.x);
+                const float bh = std::abs(zoom.box_cur_px.y - zoom.box_start_px.y);
+                if (zoom.box_dragging && bw >= dp(8.0f)) {
+                    commit_box_zoom();
+                } else if (!zoom.box_dragging || (bw < dp(8.0f) && bh < dp(8.0f))) {
+                    ImGui::OpenPopup(popup_name);
+                    res.context_opened_this_frame = true;
+                }
+            } else if (zoom.drag_mode == 6) {
+                const float dist = std::hypot(mp.x - zoom.rclick_press_px.x, mp.y - zoom.rclick_press_px.y);
+                if (dist < dp(8.0f)) {
+                    ImGui::OpenPopup(popup_name);
+                    res.context_opened_this_frame = true;
+                }
             }
             zoom.drag_mode = 0;
             zoom.box_dragging = false;
@@ -1794,6 +1938,18 @@ struct PlotViewport2D {
         parse_tick_fmt_hint(x_fmt, x_min_dec, x_sign, x_sfx);
         parse_tick_fmt_hint(y_fmt, y_min_dec, y_sign, y_sfx);
 
+        const bool has_y_label = (y_label && *y_label);
+        ImVec2 y_lbl_min(0.0f, 0.0f);
+        ImVec2 y_lbl_max(0.0f, 0.0f);
+        if (has_y_label) {
+            ScopedFont lbl_f(nullptr, 12.0f);
+            const ImVec2 ys = ImGui::CalcTextSize(y_label);
+            const float y_pos = std::floor(std::max(origin.y + dp(1.0f), plot_min.y - ys.y - dp(3.0f)));
+            const float x_pos = std::floor(std::max(origin.x + dp(2.0f), plot_min.x - dp(6.0f) - ys.x));
+            y_lbl_min = ImVec2(x_pos, y_pos);
+            y_lbl_max = ImVec2(x_pos + ys.x, y_pos + ys.y);
+        }
+
         float tick_h = dp(12.0f);
         {
             ScopedFont tick_f(mono_font, 12.0f);
@@ -1805,6 +1961,8 @@ struct PlotViewport2D {
                 const double y_span = y_max - y_min;
                 const double step = calc_nice_step(y_span, y_ticks);
                 const double first = std::ceil((y_min - step * 1e-6) / step) * step;
+                float last_y_tick_top = 1e9f;
+                const float pad = dp(2.0f);
                 for (int k = 0; k < 24; ++k) {
                     double val = first + static_cast<double>(k) * step;
                     if (val > y_max + step * 1e-4) break;
@@ -1818,7 +1976,16 @@ struct PlotViewport2D {
                     if (y_sfx && *y_sfx) std::snprintf(buf, sizeof(buf), "%s%s", num_buf, y_sfx);
                     else                 std::snprintf(buf, sizeof(buf), "%s", num_buf);
                     const ImVec2 ts = ImGui::CalcTextSize(buf);
-                    dl->AddText(ImVec2(std::floor(plot_min.x - ts.x - dp(6.0f)), std::floor(py - tick_h * 0.5f)), text_col, buf);
+                    const float tx = std::floor(plot_min.x - ts.x - dp(6.0f));
+                    const float ty = std::floor(py - tick_h * 0.5f);
+                    const bool collides_y_label = has_y_label &&
+                        (tx < y_lbl_max.x + pad) && (tx + ts.x > y_lbl_min.x - pad) &&
+                        (ty < y_lbl_max.y + pad) && (ty + ts.y > y_lbl_min.y - pad);
+                    const bool collides_prev_tick = (ty + ts.y > last_y_tick_top - pad);
+                    if (!collides_y_label && !collides_prev_tick) {
+                        dl->AddText(ImVec2(tx, ty), text_col, buf);
+                        last_y_tick_top = ty;
+                    }
                 }
             }
 
@@ -1850,19 +2017,15 @@ struct PlotViewport2D {
             }
         }
 
-        if ((x_label && *x_label) || (y_label && *y_label)) {
+        if ((x_label && *x_label) || has_y_label) {
             ScopedFont lbl_f(nullptr, 12.0f);
             if (x_label && *x_label) {
                 const ImVec2 ts = ImGui::CalcTextSize(x_label);
                 dl->AddText(ImVec2(std::floor(plot_min.x + (plot_w - ts.x) * 0.5f), std::floor(plot_max.y + tick_h + dp(4.5f))),
                             palette::U32(palette::TextDim), x_label);
             }
-            if (y_label && *y_label) {
-                const ImVec2 ys = ImGui::CalcTextSize(y_label);
-                const float y_pos = std::floor(std::max(origin.y + dp(1.0f), plot_min.y - ys.y - dp(4.0f)));
-                const float x_pos = std::floor(std::max(origin.x + dp(2.0f), plot_min.x - dp(8.0f) - ys.x));
-                dl->AddText(ImVec2(x_pos, y_pos),
-                            palette::U32(palette::TextMuted), y_label);
+            if (has_y_label) {
+                dl->AddText(y_lbl_min, palette::U32(palette::TextMuted), y_label);
             }
         }
 
@@ -2375,33 +2538,85 @@ struct PlotViewport2D {
 };
 
 // Shared 256-entry RGBA colormap builders (for Waterfall DX11 upload & Colorbar)
+// Unified 5-palette order matching Waterfall: 0: Classic, 1: Viridis, 2: Turbo, 3: Inferno, 4: Magma
 inline std::vector<uint32_t> build_colormap_lut256(int mode) {
-    // 0: Viridis, 1: Inferno, 2: Plasma, 3: Turbo
-    std::vector<uint32_t> lut(256, 0xFF000000u);
-    auto lerp_c = [](uint8_t a, uint8_t b, float f) -> uint8_t {
-        return static_cast<uint8_t>(std::clamp(a + (b - a) * f, 0.0f, 255.0f));
+    struct Stop { float pos; uint8_t r, g, b; };
+    static constexpr Stop classic_stops[7] = {
+        {0.00f,  10,  15,  45},
+        {0.20f,   0,  50, 160},
+        {0.38f,   0, 160, 210},
+        {0.55f,  30, 200,  70},
+        {0.72f, 250, 220,   0},
+        {0.88f, 240,  50,   0},
+        {1.00f, 255, 255, 255}
+    };
+    static constexpr Stop viridis_stops[5] = {
+        {0.00f,  68,   1,  84},
+        {0.25f,  59,  82, 139},
+        {0.50f,  33, 145, 140},
+        {0.75f,  94, 201,  98},
+        {1.00f, 253, 231,  37}
+    };
+    static constexpr Stop turbo_stops[6] = {
+        {0.00f,  48,  18,  59},
+        {0.20f,  70, 134, 251},
+        {0.40f,  27, 229, 181},
+        {0.60f, 164, 252,  60},
+        {0.80f, 251, 126,  33},
+        {1.00f, 122,   4,   3}
+    };
+    static constexpr Stop inferno_stops[5] = {
+        {0.00f,   0,   0,   4},
+        {0.25f,  87,  16, 110},
+        {0.50f, 187,  55,  84},
+        {0.75f, 249, 142,   9},
+        {1.00f, 252, 255, 164}
+    };
+    static constexpr Stop magma_stops[5] = {
+        {0.00f,   0,   0,   4},
+        {0.25f,  81,  18, 124},
+        {0.50f, 182,  54, 121},
+        {0.75f, 251, 136,  97},
+        {1.00f, 252, 253, 191}
     };
 
-    struct Stop { uint8_t r, g, b; };
-    static constexpr Stop viridis[5] = {{68,1,84}, {59,82,139}, {33,145,140}, {94,201,98}, {253,231,37}};
-    static constexpr Stop inferno[5] = {{0,0,4}, {87,16,110}, {188,55,84}, {249,142,9}, {252,255,164}};
-    static constexpr Stop plasma[5]  = {{13,8,135}, {126,3,168}, {204,71,120}, {248,149,64}, {240,249,33}};
-    static constexpr Stop turbo[5]   = {{48,18,59}, {40,188,235}, {164,252,60}, {251,126,33}, {122,4,3}};
+    const Stop* stops = viridis_stops;
+    size_t count = 5;
+    switch (mode) {
+        case 0: stops = classic_stops; count = 7; break;
+        case 1: stops = viridis_stops; count = 5; break;
+        case 2: stops = turbo_stops;   count = 6; break;
+        case 3: stops = inferno_stops; count = 5; break;
+        case 4: stops = magma_stops;   count = 5; break;
+        default: stops = viridis_stops; count = 5; break;
+    }
 
-    const Stop* stops = viridis;
-    if (mode == 1) stops = inferno;
-    else if (mode == 2) stops = plasma;
-    else if (mode == 3) stops = turbo;
+    std::vector<uint32_t> lut(256, IM_COL32(0, 0, 0, 255));
+    auto lerp_c = [](uint8_t a, uint8_t b, float f) -> uint8_t {
+        return static_cast<uint8_t>(std::clamp(a + (b - a) * f + 0.5f, 0.0f, 255.0f));
+    };
 
     for (int i = 0; i < 256; ++i) {
         const float t = static_cast<float>(i) / 255.0f;
-        const float pos = t * 4.0f;
-        const int idx = std::clamp(static_cast<int>(pos), 0, 3);
-        const float frac = pos - static_cast<float>(idx);
-        const uint8_t r = lerp_c(stops[idx].r, stops[idx + 1].r, frac);
-        const uint8_t g = lerp_c(stops[idx].g, stops[idx + 1].g, frac);
-        const uint8_t b = lerp_c(stops[idx].b, stops[idx + 1].b, frac);
-        lut[static_cast<size_t>(i)] = IM_COL32(r, g, b, 255);
+        if (t <= stops[0].pos) {
+            lut[static_cast<size_t>(i)] = IM_COL32(stops[0].r, stops[0].g, stops[0].b, 255);
+            continue;
+        }
+        if (t >= stops[count - 1].pos) {
+            lut[static_cast<size_t>(i)] = IM_COL32(stops[count - 1].r, stops[count - 1].g, stops[count - 1].b, 255);
+            continue;
+        }
+        for (size_t a = 0; a + 1 < count; ++a) {
+            if (t >= stops[a].pos && t <= stops[a + 1].pos) {
+                const float denom = std::max(1e-6f, stops[a + 1].pos - stops[a].pos);
+                const float seg = std::clamp((t - stops[a].pos) / denom, 0.0f, 1.0f);
+                const uint8_t r = lerp_c(stops[a].r, stops[a + 1].r, seg);
+                const uint8_t g = lerp_c(stops[a].g, stops[a + 1].g, seg);
+                const uint8_t b = lerp_c(stops[a].b, stops[a + 1].b, seg);
+                lut[static_cast<size_t>(i)] = IM_COL32(r, g, b, 255);
+                break;
+            }
+        }
     }
     return lut;
 }
@@ -2441,14 +2656,22 @@ inline void draw_vertical_colorbar(
 
     ImFont* f = mono_font ? mono_font : ImGui::GetFont();
     const float fs = font_dp(12.0f);
-    char buf[24];
+    int dec = 0;
+    bool show_sign = false;
+    const char* sfx = "";
+    parse_tick_fmt_hint(fmt ? fmt : "%.0f", dec, show_sign, sfx);
+    char buf[32];
     constexpr int kTicks = 5;
     for (int i = 0; i < kTicks; ++i) {
         const float frac = static_cast<float>(i) / static_cast<float>(kTicks - 1);
         const double val = vmax - frac * (vmax - vmin);
         const float y = std::floor(bar_min.y + frac * h);
         dl->AddLineH(bar_max.x, bar_max.x + dp(4.0f), y, palette::PlotBorder32, 1.0f);
-        std::snprintf(buf, sizeof(buf), fmt ? fmt : "%.0f", val);
+        if (show_sign) {
+            std::snprintf(buf, sizeof(buf), "%+.*f%s", dec, val, sfx);
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.*f%s", dec, val, sfx);
+        }
         const ImVec2 tsz = f->CalcTextSizeA(fs, FLT_MAX, 0.0f, buf);
         dl->AddText(f, fs, ImVec2(std::floor(bar_max.x + dp(6.0f)), std::floor(y - tsz.y * 0.5f)), palette::TextMuted32, buf);
     }

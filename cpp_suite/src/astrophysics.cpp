@@ -12,18 +12,22 @@ namespace astro {
 
 namespace {
 
-constexpr double kInvSqrt2 = 0.7071067811865475244;
 constexpr double kTwoOverSqrtPi = 1.1283791670955125739;
 
-// Exact power-spectrum bin-correlation factor F_corr = 1 + 2 * sum_{L>=1} rho_power(L)
-double window_corr_factor(WindowType w) {
-    switch (w) {
-        case WindowType::Hann:           return 1.944444;
-        case WindowType::BlackmanHarris: return 2.7632;
-        case WindowType::Blackman:
-        default:                         return 2.3480;
+struct FitContext {
+    double f_corr_hint = 0.0;       // >= 1.0 when known from AstroConfig; 0.0 = estimate empirically
+    double sigma_th_hint = -1.0;    // >= 0.0 when passed from calculate_metrics; < 0 = standalone
+    WindowType window = WindowType::Blackman;
+    bool welch_overlap = true;
+    bool has_window_info = false;
+
+    double amp_floor() const {
+        if (sigma_th_hint >= 0.0) {
+            return std::max(1e-4, 0.25 * sigma_th_hint);
+        }
+        return 1e-4;
     }
-}
+};
 
 double compute_median(std::vector<double>& v) {
     if (v.empty()) return 0.0;
@@ -50,13 +54,16 @@ double estimate_mad_std(const std::vector<double>& vals) {
     return 1.4826 * compute_median(tmp);
 }
 
-// Unbiased lag-6 difference MAD thermal noise estimator:
-// sigma = 1.4826 * median(|y[i] - y[i - lag]|) / sqrt(2)
-// Unbiased to <0.01% for Hann, Blackman, and Blackman-Harris windows (rho(6) = 0)
+// Unbiased lag-6 difference MAD thermal noise estimator with autocorrelation-corrected lag-1..4 fallback:
+// sigma = 1.4826 * median(|y[i] - y[i - lag]|) / sqrt(2 * max(0.05, 1 - rho(lag)))
+// Unbiased for Hann, Blackman, and Blackman-Harris windows (rho(6) = 0)
 // and immune to smooth standing-wave ripples and isolated RFI outliers.
-double estimate_lag6_thermal_rms(
+double estimate_thermal_noise_mad(
     const std::vector<double>& y,
-    const std::vector<uint8_t>& clean_mask
+    const std::vector<uint8_t>& clean_mask,
+    WindowType window = WindowType::Blackman,
+    bool welch_overlap = true,
+    bool use_window_autocorr = false
 ) {
     const size_t n = std::min(y.size(), clean_mask.size());
     if (n < 2) return 0.0;
@@ -65,6 +72,7 @@ double estimate_lag6_thermal_rms(
     std::vector<double> diffs;
     diffs.reserve(n);
     std::vector<double> best_diffs;
+    double best_denom = std::sqrt(2.0);
 
     for (size_t lag : kLags) {
         if (n <= lag) continue;
@@ -78,16 +86,22 @@ double estimate_lag6_thermal_rms(
                 }
             }
         }
+        const double rho = (lag >= 5 || !use_window_autocorr)
+            ? 0.0
+            : window_autocorr_lag(window, static_cast<int>(lag), welch_overlap);
+        const double denom = std::sqrt(2.0 * std::max(0.05, 1.0 - rho));
+
         if (diffs.size() >= 16) {
-            return 1.4826 * compute_median(diffs) * kInvSqrt2;
+            return 1.4826 * compute_median(diffs) / denom;
         }
         if (diffs.size() > best_diffs.size()) {
             best_diffs = diffs;
+            best_denom = denom;
         }
     }
 
     if (best_diffs.size() >= 4) {
-        return 1.4826 * compute_median(best_diffs) * kInvSqrt2;
+        return 1.4826 * compute_median(best_diffs) / best_denom;
     }
 
     std::vector<double> clean_vals;
@@ -100,9 +114,14 @@ double estimate_lag6_thermal_rms(
     return estimate_mad_std(clean_vals);
 }
 
-double estimate_lag6_thermal_rms(const std::vector<double>& y) {
+double estimate_thermal_noise_mad(
+    const std::vector<double>& y,
+    WindowType window = WindowType::Blackman,
+    bool welch_overlap = true,
+    bool use_window_autocorr = false
+) {
     std::vector<uint8_t> all_clean(y.size(), 1);
-    return estimate_lag6_thermal_rms(y, all_clean);
+    return estimate_thermal_noise_mad(y, all_clean, window, welch_overlap, use_window_autocorr);
 }
 
 // Robust sigma-clipped RMS (matches true Gaussian & sinusoidal ripple RMS while rejecting spikes)
@@ -237,20 +256,51 @@ std::vector<double> smooth_gaussian_velocity(
         if (out_kernel_w0) *out_kernel_w0 = kernel[static_cast<size_t>(clamped_radius)];
     }
 
-    for (size_t i = 0; i < n; ++i) {
-        const int ii = static_cast<int>(i);
-        const int j_lo = std::max(0, ii - clamped_radius);
-        const int j_hi = std::min(static_cast<int>(n) - 1, ii + clamped_radius);
-        double acc = 0.0;
-        double wsum = 0.0;
-        for (int j = j_lo; j <= j_hi; ++j) {
-            const double yj = y[static_cast<size_t>(j)];
-            if (!std::isfinite(yj)) continue;
-            const double w = kernel[static_cast<size_t>(j - ii + clamped_radius)];
-            acc += w * yj;
-            wsum += w;
+    bool is_uniform = true;
+    for (size_t i = 1; i < n; ++i) {
+        if (std::abs(std::abs(v[i] - v[i - 1]) - dv) > 0.25 * dv) {
+            is_uniform = false;
+            break;
         }
-        out[i] = (wsum > 0.0) ? (acc / wsum) : (std::isfinite(y[i]) ? y[i] : 0.0);
+    }
+
+    if (is_uniform) {
+        for (size_t i = 0; i < n; ++i) {
+            const int ii = static_cast<int>(i);
+            const int j_lo = std::max(0, ii - clamped_radius);
+            const int j_hi = std::min(static_cast<int>(n) - 1, ii + clamped_radius);
+            double acc = 0.0;
+            double wsum = 0.0;
+            for (int j = j_lo; j <= j_hi; ++j) {
+                const double yj = y[static_cast<size_t>(j)];
+                if (!std::isfinite(yj)) continue;
+                const double w = kernel[static_cast<size_t>(j - ii + clamped_radius)];
+                acc += w * yj;
+                wsum += w;
+            }
+            out[i] = (wsum > 0.0) ? (acc / wsum) : (std::isfinite(y[i]) ? y[i] : 0.0);
+        }
+    } else {
+        // Exact velocity-distance kernel when flagged DC/RFI bins create gaps in v
+        const double inv_2sv2 = 0.5 / (sigma_v_kms * sigma_v_kms);
+        const double max_dv = 3.5 * sigma_v_kms;
+        for (size_t i = 0; i < n; ++i) {
+            if (!std::isfinite(v[i])) {
+                out[i] = std::isfinite(y[i]) ? y[i] : 0.0;
+                continue;
+            }
+            double acc = 0.0;
+            double wsum = 0.0;
+            for (size_t j = 0; j < n; ++j) {
+                if (!std::isfinite(v[j]) || !std::isfinite(y[j])) continue;
+                const double dist = v[j] - v[i];
+                if (std::abs(dist) > max_dv) continue;
+                const double w = std::exp(-dist * dist * inv_2sv2);
+                acc += w * y[j];
+                wsum += w;
+            }
+            out[i] = (wsum > 0.0) ? (acc / wsum) : (std::isfinite(y[i]) ? y[i] : 0.0);
+        }
     }
     return out;
 }
@@ -269,7 +319,7 @@ FitGoodness evaluate_fit_goodness(
     const std::vector<double>& model_sub,
     int k_params,
     double peak_amp,
-    double f_corr_hint = 0.0
+    const FitContext& ctx
 ) {
     FitGoodness g;
     const size_t m = std::min(t_sub.size(), model_sub.size());
@@ -282,13 +332,13 @@ FitGoodness evaluate_fit_goodness(
         g.rss_fit += resid[i] * resid[i];
     }
 
-    g.sigma_th = estimate_lag6_thermal_rms(resid);
+    g.sigma_th = estimate_thermal_noise_mad(resid, ctx.window, ctx.welch_overlap, ctx.has_window_info);
     if (g.sigma_th <= 1e-12) {
         const double mad_r = estimate_mad_std(resid);
         if (mad_r > g.sigma_th) g.sigma_th = mad_r;
     }
 
-    const double f_corr = (f_corr_hint >= 1.0) ? f_corr_hint : estimate_empirical_f_corr(resid);
+    const double f_corr = (ctx.f_corr_hint >= 1.0) ? ctx.f_corr_hint : estimate_empirical_f_corr(resid);
     const double n_eff = std::max(2.0, static_cast<double>(m) / std::max(1.0, f_corr));
 
     if (g.rss_null > 1e-18) {
@@ -299,16 +349,18 @@ FitGoodness evaluate_fit_goodness(
         g.delta_bic = -static_cast<double>(k_params) * std::log(std::max(2.0, n_eff));
     }
 
-    const double dof = std::max(1.0, static_cast<double>(m) - static_cast<double>(k_params));
+    // Effective correlated-noise DOF: E[RSS / sigma^2] = m - k_params * F_corr
+    const double dof = std::max(1.0, static_cast<double>(m) - static_cast<double>(k_params) * std::max(1.0, f_corr));
     if (g.sigma_th > 1e-9) {
         g.reduced_chi2 = g.rss_fit / (dof * g.sigma_th * g.sigma_th);
     } else {
         g.reduced_chi2 = (g.rss_fit <= 1e-12) ? 0.0 : (g.rss_fit / dof);
     }
 
-    const bool noiseless_high_r2 = (g.rss_null > 1e-12) &&
+    const double amp_floor = ctx.amp_floor();
+    const bool noiseless_high_r2 = (g.rss_null > 1e-14) &&
                                    (g.rss_fit < 0.25 * g.rss_null) &&
-                                   (peak_amp > 0.05) &&
+                                   (peak_amp > amp_floor) &&
                                    (g.sigma_th < 0.02 * peak_amp);
     g.passes_bic = (g.delta_bic > 6.0) || noiseless_high_r2;
     return g;
@@ -320,7 +372,7 @@ bool invert_3x3(const double A[3][3], double inv[3][3]) {
                - A[0][1] * (A[1][0] * A[2][2] - A[1][2] * A[2][0])
                + A[0][2] * (A[1][0] * A[2][1] - A[1][1] * A[2][0]);
 
-    double scale = std::max(1.0, std::max({std::abs(A[0][0]), std::abs(A[1][1]), std::abs(A[2][2])}));
+    double scale = std::max(1e-12, std::max({std::abs(A[0][0]), std::abs(A[1][1]), std::abs(A[2][2])}));
     const double scale3 = scale * scale * scale;
     if (!std::isfinite(det) || !std::isfinite(scale3) || std::abs(det) < 1e-18 * scale3) return false;
     double inv_det = 1.0 / det;
@@ -348,10 +400,17 @@ bool invert_3x3(const double A[3][3], double inv[3][3]) {
 // Generic NxN linear system solver (N <= 9) with partial pivoting for multi-parameter Levenberg-Marquardt
 bool solve_linear_nxn(int n, const double A[9][9], const double b[9], double x[9]) {
     double M[9][10] = {};
+    double mat_scale = 0.0;
     for (int i = 0; i < n; ++i) {
-        for (int j = 0; j < n; ++j) M[i][j] = A[i][j];
+        for (int j = 0; j < n; ++j) {
+            M[i][j] = A[i][j];
+            mat_scale = std::max(mat_scale, std::abs(A[i][j]));
+        }
         M[i][n] = b[i];
     }
+    if (!std::isfinite(mat_scale) || mat_scale <= 0.0) return false;
+    const double piv_tol = std::max(1e-30, 1e-14 * mat_scale);
+
     for (int col = 0; col < n; ++col) {
         int piv = col;
         double max_v = std::abs(M[col][col]);
@@ -362,7 +421,7 @@ bool solve_linear_nxn(int n, const double A[9][9], const double b[9], double x[9
                 piv = r;
             }
         }
-        if (!std::isfinite(max_v) || max_v < 1e-15) return false;
+        if (!std::isfinite(max_v) || max_v < piv_tol) return false;
         if (piv != col) {
             for (int c = col; c <= n; ++c) std::swap(M[col][c], M[piv][c]);
         }
@@ -377,37 +436,136 @@ bool solve_linear_nxn(int n, const double A[9][9], const double b[9], double x[9
     for (int i = n - 1; i >= 0; --i) {
         double sum = M[i][n];
         for (int j = i + 1; j < n; ++j) sum -= M[i][j] * x[j];
-        if (!std::isfinite(M[i][i]) || std::abs(M[i][i]) < 1e-15) return false;
+        if (!std::isfinite(M[i][i]) || std::abs(M[i][i]) < piv_tol) return false;
         x[i] = sum / M[i][i];
         if (!std::isfinite(x[i])) return false;
     }
     return true;
 }
 
+struct DensePeakFwhm {
+    double pk_val = 0.0;
+    double v_peak_exact = 0.0;
+    double fwhm_exact = 0.0;
+    double v_left = 0.0;
+    double v_right = 0.0;
+    double half_h = 0.0;
+};
+
+template <typename EvalFn>
+DensePeakFwhm measure_dense_peak_and_fwhm(
+    EvalFn&& eval_fn,
+    double v_lo,
+    double v_hi,
+    double fallback_v_peak,
+    double fallback_fwhm,
+    double amp_floor
+) {
+    DensePeakFwhm out;
+    out.v_peak_exact = fallback_v_peak;
+    out.fwhm_exact = fallback_fwhm;
+    out.v_left = fallback_v_peak - 0.5 * fallback_fwhm;
+    out.v_right = fallback_v_peak + 0.5 * fallback_fwhm;
+    if (!std::isfinite(v_lo) || !std::isfinite(v_hi) || v_hi <= v_lo + 1e-9) {
+        return out;
+    }
+
+    constexpr int kGridN = 401;
+    const double v_step = (v_hi - v_lo) / static_cast<double>(kGridN - 1);
+    double vals[kGridN];
+    int pk_idx = kGridN / 2;
+    double pk_val = -std::numeric_limits<double>::infinity();
+    for (int g = 0; g < kGridN; ++g) {
+        vals[g] = eval_fn(v_lo + static_cast<double>(g) * v_step);
+        if (vals[g] > pk_val) {
+            pk_val = vals[g];
+            pk_idx = g;
+        }
+    }
+
+    double v_peak_exact = v_lo + static_cast<double>(pk_idx) * v_step;
+    if (pk_idx > 0 && pk_idx + 1 < kGridN) {
+        const double ym = vals[pk_idx - 1], y0 = vals[pk_idx], yp = vals[pk_idx + 1];
+        const double denom = ym - 2.0 * y0 + yp;
+        if (denom < -1e-12) {
+            const double frac = std::clamp(0.5 * (ym - yp) / denom, -0.5, 0.5);
+            v_peak_exact = v_lo + (static_cast<double>(pk_idx) + frac) * v_step;
+            const double pk_parab = y0 - 0.25 * (ym - yp) * frac;
+            if (std::isfinite(pk_parab) && pk_parab >= pk_val) {
+                pk_val = pk_parab;
+            }
+        }
+    }
+
+    out.pk_val = pk_val;
+    out.v_peak_exact = v_peak_exact;
+    out.half_h = 0.5 * pk_val;
+
+    if (pk_val > amp_floor) {
+        int l_g = 0;
+        while (l_g + 1 < kGridN && vals[l_g] < out.half_h) ++l_g;
+        int r_g = kGridN - 1;
+        while (r_g > 0 && vals[r_g] < out.half_h) --r_g;
+
+        auto grid_v = [&](int idx) { return v_lo + static_cast<double>(idx) * v_step; };
+        double v_left = out.v_left;
+        double v_right = out.v_right;
+        if (l_g > 0 && l_g < kGridN) {
+            const double y0 = vals[l_g - 1], y1 = vals[l_g];
+            const double t = (std::abs(y1 - y0) > 1e-12) ? std::clamp((out.half_h - y0) / (y1 - y0), 0.0, 1.0) : 0.0;
+            v_left = grid_v(l_g - 1) + t * v_step;
+        } else {
+            v_left = grid_v(l_g);
+        }
+        if (r_g >= 0 && r_g + 1 < kGridN) {
+            const double y0 = vals[r_g], y1 = vals[r_g + 1];
+            const double t = (std::abs(y1 - y0) > 1e-12) ? std::clamp((out.half_h - y0) / (y1 - y0), 0.0, 1.0) : 0.0;
+            v_right = grid_v(r_g) + t * v_step;
+        } else {
+            v_right = grid_v(r_g);
+        }
+        if (v_right > v_left) {
+            out.v_left = v_left;
+            out.v_right = v_right;
+            out.fwhm_exact = v_right - v_left;
+        }
+    }
+    return out;
+}
+
 void populate_nonparametric_moments(
     const std::vector<double>& v_sub,
     const std::vector<double>& t_sub,
-    GaussianFit& fit
+    GaussianFit& fit,
+    const FitContext& ctx
 ) {
     const size_t n = v_sub.size();
     if (n < 3) return;
     const double dv = std::max(1e-9, std::abs(v_sub.back() - v_sub.front()) / static_cast<double>(n - 1));
 
+    // Local bin widths (identical to uniform dv on contiguous grids; smoothly bridges flagged DC/RFI gaps)
+    std::vector<double> dv_w(n, dv);
+    dv_w[0] = std::max(1e-9, std::abs(v_sub[1] - v_sub[0]));
+    dv_w[n - 1] = std::max(1e-9, std::abs(v_sub[n - 1] - v_sub[n - 2]));
+    for (size_t i = 1; i + 1 < n; ++i) {
+        dv_w[i] = std::max(1e-9, 0.5 * std::abs(v_sub[i + 1] - v_sub[i - 1]));
+    }
+
     // Unbiased signed integrated flux M0 (never clamps negative noise to 0)
     double m0 = 0.0;
     for (size_t i = 0; i < n; ++i) {
-        m0 += t_sub[i] * dv;
+        m0 += t_sub[i] * dv_w[i];
     }
     fit.moment0_k_kms = m0;
 
     // Estimate channel noise via unbiased lag-6 difference MAD
-    const double sigma_est = estimate_lag6_thermal_rms(t_sub);
+    const double sigma_est = estimate_thermal_noise_mad(t_sub, ctx.window, ctx.welch_overlap, ctx.has_window_info);
 
     // Identify signal support via physical velocity-space smoothing to reject outer noise spikes
     double k_sum_w2 = 1.0;
     const double sm_sig = std::max(1.5, 1.5 * dv);
     const std::vector<double> t_sm = smooth_gaussian_velocity(v_sub, t_sub, sm_sig, &k_sum_w2, nullptr);
-    const double f_corr_est = estimate_empirical_f_corr(t_sub);
+    const double f_corr_est = (ctx.f_corr_hint >= 1.0) ? ctx.f_corr_hint : estimate_empirical_f_corr(t_sub);
     const double sm_noise = sigma_est * std::sqrt(std::min(1.0, f_corr_est * k_sum_w2));
 
     size_t sm_pk_idx = 0;
@@ -432,8 +590,8 @@ void populate_nonparametric_moments(
         for (size_t i = 0; i < n; ++i) {
             if (t_sub[i] > thr) {
                 sig_mask[i] = 1;
-                m_sig += t_sub[i] * dv;
-                m1_num += t_sub[i] * v_sub[i] * dv;
+                m_sig += t_sub[i] * dv_w[i];
+                m1_num += t_sub[i] * v_sub[i] * dv_w[i];
                 ++sig_bins;
             }
         }
@@ -444,8 +602,8 @@ void populate_nonparametric_moments(
         while (r + 1 < n && t_sm[r + 1] >= sm_thr) ++r;
         for (size_t i = l; i <= r; ++i) {
             sig_mask[i] = 1;
-            m_sig += t_sub[i] * dv;
-            m1_num += t_sub[i] * v_sub[i] * dv;
+            m_sig += t_sub[i] * dv_w[i];
+            m1_num += t_sub[i] * v_sub[i] * dv_w[i];
             ++sig_bins;
         }
     }
@@ -456,7 +614,7 @@ void populate_nonparametric_moments(
         for (size_t i = 0; i < n; ++i) {
             if (sig_mask[i]) {
                 const double dv_c = v_sub[i] - fit.moment1_kms;
-                m2_num += t_sub[i] * dv_c * dv_c * dv;
+                m2_num += t_sub[i] * dv_c * dv_c * dv_w[i];
             }
         }
         fit.moment2_sigma_kms = std::sqrt(std::max(0.0, m2_num / m_sig));
@@ -473,15 +631,15 @@ void populate_nonparametric_moments(
             m_sig = 0.0;
             m1_num = 0.0;
             for (size_t i = l; i <= r; ++i) {
-                m_sig += t_sub[i] * dv;
-                m1_num += t_sub[i] * v_sub[i] * dv;
+                m_sig += t_sub[i] * dv_w[i];
+                m1_num += t_sub[i] * v_sub[i] * dv_w[i];
             }
             if (m_sig > 1e-9) {
                 fit.moment1_kms = m1_num / m_sig;
                 double m2_num = 0.0;
                 for (size_t i = l; i <= r; ++i) {
                     const double dv_c = v_sub[i] - fit.moment1_kms;
-                    m2_num += t_sub[i] * dv_c * dv_c * dv;
+                    m2_num += t_sub[i] * dv_c * dv_c * dv_w[i];
                 }
                 fit.moment2_sigma_kms = std::sqrt(std::max(0.0, m2_num / m_sig));
             }
@@ -493,7 +651,7 @@ GaussianFit fit_gaussian_impl(
     const std::vector<double>& vel_kms,
     const std::vector<double>& temp_k,
     const std::vector<uint8_t>& hi_window,
-    double f_corr_hint
+    const FitContext& ctx
 ) {
     GaussianFit res;
     res.method = LineAnalysisMethod::GaussianLS;
@@ -513,6 +671,7 @@ GaussianFit fit_gaussian_impl(
     const size_t m = v_sub.size();
     if (m < 5) return res;
 
+    const double amp_floor = ctx.amp_floor();
     auto mm_v = std::minmax_element(v_sub.begin(), v_sub.end());
     const double v_hi_min = *mm_v.first;
     const double v_hi_max = *mm_v.second;
@@ -579,7 +738,7 @@ GaussianFit fit_gaussian_impl(
         sum_g2 += g * g;
     }
     const double a_proj = (sum_g2 > 1e-12) ? (sum_tg / sum_g2) : sm_peak;
-    const double a_init = (a_proj > 0.05) ? a_proj : sm_peak;
+    const double a_init = (a_proj > amp_floor) ? a_proj : sm_peak;
 
     double a = a_init;
     double v0 = v0_init;
@@ -735,10 +894,12 @@ GaussianFit fit_gaussian_impl(
             jacobian_valid = true;
         }
 
+        const double max_diag = std::max({j00, j11, j22});
+        const double diag_floor = 1e-6 * max_diag + 1e-12;
         double A_damped[3][3] = {
-            { j00 + lambda * (j00 + 1e-3), j01, j02 },
-            { j01, j11 + lambda * (j11 + 1e-3), j12 },
-            { j02, j12, j22 + lambda * (j22 + 1e-3) }
+            { j00 + lambda * (j00 + diag_floor), j01, j02 },
+            { j01, j11 + lambda * (j11 + diag_floor), j12 },
+            { j02, j12, j22 + lambda * (j22 + diag_floor) }
         };
 
         double inv_A[3][3];
@@ -756,7 +917,8 @@ GaussianFit fit_gaussian_impl(
 
         // Proportional trust-region step limiter preserving exact Gauss-Newton direction
         double step_scale = 1.0;
-        if (std::abs(delta[0]) > 0.5 * std::max(0.2, a)) step_scale = std::min(step_scale, (0.5 * std::max(0.2, a)) / std::abs(delta[0]));
+        const double lim_a = 0.5 * std::max(2.0 * amp_floor, a);
+        if (std::abs(delta[0]) > lim_a) step_scale = std::min(step_scale, lim_a / std::abs(delta[0]));
         if (std::abs(delta[1]) > 5.0) step_scale = std::min(step_scale, 5.0 / std::abs(delta[1]));
         if (std::abs(delta[2]) > 0.5 * sigma) step_scale = std::min(step_scale, (0.5 * sigma) / std::abs(delta[2]));
 
@@ -764,12 +926,15 @@ GaussianFit fit_gaussian_impl(
         delta[1] *= step_scale;
         delta[2] *= step_scale;
 
-        double new_a = std::clamp(a + delta[0], 0.04, max_a_bound);
+        double new_a = std::clamp(a + delta[0], 0.5 * amp_floor, max_a_bound);
         double new_v0 = std::clamp(v0 + delta[1], v_hi_min, v_hi_max);
         double new_sig = std::clamp(sigma + delta[2], sig_min, sig_max);
 
         double new_chi2 = eval_chi2(new_a, new_v0, new_sig);
         if (new_chi2 < current_chi2) {
+            const double step_a = std::abs(new_a - a);
+            const double step_v = std::abs(new_v0 - v0);
+            const double step_s = std::abs(new_sig - sigma);
             current_chi2 = new_chi2;
             a = new_a;
             v0 = new_v0;
@@ -777,7 +942,7 @@ GaussianFit fit_gaussian_impl(
             jacobian_valid = false;
             successful_steps++;
             lambda = std::max(1e-7, lambda * 0.5);
-            if (std::abs(delta[0]) < 1e-4 && std::abs(delta[1]) < 1e-4 && std::abs(delta[2]) < 1e-4) {
+            if (step_a < 1e-4 && step_v < 1e-4 && step_s < 1e-4) {
                 converged = true;
                 break;
             }
@@ -795,7 +960,7 @@ GaussianFit fit_gaussian_impl(
         model_sub[i] = a * std::exp(neg_half_inv_sig2 * diff * diff);
     }
 
-    const FitGoodness good = evaluate_fit_goodness(t_sub, model_sub, 3, a, f_corr_hint);
+    const FitGoodness good = evaluate_fit_goodness(t_sub, model_sub, 3, a, ctx);
     res.delta_bic = good.delta_bic;
     res.reduced_chi2 = good.reduced_chi2;
     res.rmse_k = std::sqrt(current_chi2 / static_cast<double>(std::max<size_t>(1, m)));
@@ -803,7 +968,7 @@ GaussianFit fit_gaussian_impl(
     const bool fit_valid = (successful_steps > 0 || converged || good.passes_bic) &&
                            good.passes_bic &&
                            (current_chi2 <= initial_chi2 + 1e-12) &&
-                           (a > 0.05 && a < max_a_bound * 0.99) &&
+                           (a > amp_floor && a < max_a_bound * 0.99) &&
                            (sigma > sig_min * 1.05 && sigma < sig_max * 0.98);
 
     if (fit_valid) {
@@ -856,50 +1021,53 @@ GaussianFit fit_double_gaussian_from_base(
     double v_hi_min,
     double v_hi_max,
     double dv_sub,
-    const GaussianFit& base_fit,
-    double f_corr_hint
+    const GaussianFit& seed_fit,
+    const FitContext& ctx,
+    double out_p[6] = nullptr
 ) {
     const size_t n_all = vel_kms.size();
     const size_t m = v_sub.size();
+    const double amp_floor = ctx.amp_floor();
     const double hi_span = std::max(1.0, v_hi_max - v_hi_min);
     const double sig_min = std::max(0.5, 0.5 * dv_sub);
     const double sig_max = std::min(90.0, std::max(5.0, 0.8 * hi_span));
 
     // Seed Component 2 from a velocity-smoothed residual (never a single raw noisy bin)
     std::vector<double> res1(m);
-    const double inv_s1 = 1.0 / std::max(0.5, base_fit.sigma_kms);
+    const double s1_seed = std::clamp(seed_fit.sigma_kms, sig_min, sig_max);
+    const double inv_s1 = 1.0 / std::max(0.5, s1_seed);
     for (size_t j = 0; j < m; ++j) {
-        const double u1 = (v_sub[j] - base_fit.v_center_kms) * inv_s1;
-        res1[j] = t_sub[j] - base_fit.amplitude_k * std::exp(-0.5 * u1 * u1);
+        const double u1 = (v_sub[j] - seed_fit.v_center_kms) * inv_s1;
+        res1[j] = t_sub[j] - seed_fit.amplitude_k * std::exp(-0.5 * u1 * u1);
     }
     const std::vector<double> res1_sm = smooth_gaussian_velocity(v_sub, res1, std::max(1.5, 2.0 * dv_sub));
 
-    const double shift_fallback = std::min(14.0, std::max(3.0, 2.0 * base_fit.sigma_kms));
+    const double shift_fallback = std::min(14.0, std::max(3.0, 2.0 * s1_seed));
     const double v2_fallback = std::clamp(
-        base_fit.v_center_kms + ((base_fit.v_center_kms >= 0.5 * (v_hi_min + v_hi_max)) ? -shift_fallback : shift_fallback),
+        seed_fit.v_center_kms + ((seed_fit.v_center_kms >= 0.5 * (v_hi_min + v_hi_max)) ? -shift_fallback : shift_fallback),
         v_hi_min, v_hi_max
     );
 
     double p[6] = {
-        base_fit.amplitude_k * 0.85,
-        std::clamp(base_fit.v_center_kms, v_hi_min, v_hi_max),
-        std::clamp(base_fit.sigma_kms * 0.80, sig_min, sig_max),
-        std::max(0.10, base_fit.amplitude_k * 0.25),
+        std::max(amp_floor, seed_fit.amplitude_k * 0.85),
+        std::clamp(seed_fit.v_center_kms, v_hi_min, v_hi_max),
+        std::clamp(s1_seed * 0.80, sig_min, sig_max),
+        std::max(amp_floor, seed_fit.amplitude_k * 0.25),
         v2_fallback,
-        std::clamp(base_fit.sigma_kms * 0.90, sig_min, sig_max)
+        std::clamp(s1_seed * 0.90, sig_min, sig_max)
     };
 
     double best_res = -1e9;
     size_t best_j = 0;
     for (size_t j = 0; j < m; ++j) {
-        const double dv1 = std::abs(v_sub[j] - base_fit.v_center_kms);
-        if (dv1 > 0.65 * base_fit.sigma_kms && res1_sm[j] > best_res) {
+        const double dv1 = std::abs(v_sub[j] - seed_fit.v_center_kms);
+        if (dv1 > 0.65 * s1_seed && res1_sm[j] > best_res) {
             best_res = res1_sm[j];
             best_j = j;
         }
     }
-    if (best_res > 0.08 * base_fit.amplitude_k) {
-        p[3] = std::max(0.15, best_res);
+    if (best_res > 0.08 * seed_fit.amplitude_k) {
+        p[3] = std::max(amp_floor, best_res);
         p[4] = std::clamp(v_sub[best_j], v_hi_min, v_hi_max);
     }
 
@@ -923,7 +1091,7 @@ GaussianFit fit_double_gaussian_from_base(
 
     double cur_chi2 = chi2_2g(p);
     double lambda = 1.0;
-    const double max_a = std::max(10.0, base_fit.amplitude_k * 2.5 + 5.0);
+    const double max_a = std::max(10.0, seed_fit.amplitude_k * 2.5 + 5.0);
 
     bool jac_valid = false;
     double JTJ_cached[9][9] = {};
@@ -955,10 +1123,13 @@ GaussianFit fit_double_gaussian_from_base(
             jac_valid = true;
         }
 
+        double max_diag = 0.0;
+        for (int a = 0; a < 6; ++a) max_diag = std::max(max_diag, JTJ_cached[a][a]);
+        const double diag_floor = 1e-6 * max_diag + 1e-12;
         double A_damped[9][9] = {};
         for (int a = 0; a < 6; ++a) {
             for (int b = 0; b < 6; ++b) A_damped[a][b] = JTJ_cached[a][b];
-            A_damped[a][a] += lambda * (JTJ_cached[a][a] + 1e-3);
+            A_damped[a][a] += lambda * (JTJ_cached[a][a] + diag_floor);
         }
 
         double delta[9] = {};
@@ -970,8 +1141,8 @@ GaussianFit fit_double_gaussian_from_base(
 
         // Proportional trust-region step scaling
         double step_scale = 1.0;
-        const double lim_a0 = 0.5 * std::max(0.2, p[0]);
-        const double lim_a3 = 0.5 * std::max(0.2, p[3]);
+        const double lim_a0 = 0.5 * std::max(2.0 * amp_floor, p[0]);
+        const double lim_a3 = 0.5 * std::max(2.0 * amp_floor, p[3]);
         if (std::abs(delta[0]) > lim_a0) step_scale = std::min(step_scale, lim_a0 / std::abs(delta[0]));
         if (std::abs(delta[1]) > 5.0)    step_scale = std::min(step_scale, 5.0 / std::abs(delta[1]));
         if (std::abs(delta[2]) > 0.5 * p[2]) step_scale = std::min(step_scale, (0.5 * p[2]) / std::abs(delta[2]));
@@ -980,10 +1151,10 @@ GaussianFit fit_double_gaussian_from_base(
         if (std::abs(delta[5]) > 0.5 * p[5]) step_scale = std::min(step_scale, (0.5 * p[5]) / std::abs(delta[5]));
 
         double cand[6] = {
-            std::clamp(p[0] + step_scale * delta[0], 0.05, max_a),
+            std::clamp(p[0] + step_scale * delta[0], 0.5 * amp_floor, max_a),
             std::clamp(p[1] + step_scale * delta[1], v_hi_min, v_hi_max),
             std::clamp(p[2] + step_scale * delta[2], sig_min, sig_max),
-            std::clamp(p[3] + step_scale * delta[3], 0.02, max_a),
+            std::clamp(p[3] + step_scale * delta[3], 0.25 * amp_floor, max_a),
             std::clamp(p[4] + step_scale * delta[4], v_hi_min, v_hi_max),
             std::clamp(p[5] + step_scale * delta[5], sig_min, sig_max)
         };
@@ -1008,35 +1179,42 @@ GaussianFit fit_double_gaussian_from_base(
         std::swap(p[1], p[4]);
         std::swap(p[2], p[5]);
     }
+    if (out_p) {
+        for (int k = 0; k < 6; ++k) out_p[k] = p[k];
+    }
+
+    // Dense 401-point composite curve evaluation for exact peak & composite FWHM
+    const double grid_lo = std::min(p[1] - 4.5 * p[2], p[4] - 4.5 * p[5]);
+    const double grid_hi = std::max(p[1] + 4.5 * p[2], p[4] + 4.5 * p[5]);
+    const DensePeakFwhm comp = measure_dense_peak_and_fwhm(
+        [&](double v) { return eval_2g(p, v); },
+        grid_lo, grid_hi, p[1], GAUSSIAN_SIGMA_TO_FWHM * p[2], amp_floor
+    );
 
     std::vector<double> model_sub(m);
-    double pk_val = -1e9;
-    double pk_vel = p[1];
     for (size_t i = 0; i < m; ++i) {
         model_sub[i] = eval_2g(p, v_sub[i]);
-        if (model_sub[i] > pk_val) {
-            pk_val = model_sub[i];
-            pk_vel = v_sub[i];
-        }
     }
-    const FitGoodness good = evaluate_fit_goodness(t_sub, model_sub, 6, std::max(p[0], pk_val), f_corr_hint);
+    const double peak_eval = std::max(p[0], comp.pk_val);
+    const FitGoodness good = evaluate_fit_goodness(t_sub, model_sub, 6, peak_eval, ctx);
 
-    GaussianFit res = base_fit;
+    GaussianFit res = seed_fit;
     res.method = LineAnalysisMethod::DoubleGaussian;
     res.delta_bic = good.delta_bic;
     res.reduced_chi2 = good.reduced_chi2;
     res.rmse_k = std::sqrt(cur_chi2 / static_cast<double>(std::max<size_t>(1, m)));
-    res.success = good.passes_bic && (p[0] > 0.05);
+    res.success = good.passes_bic && (peak_eval > amp_floor);
 
     if (res.success) {
-        res.amplitude_k = p[0];
+        // Composite curve peak & composite FWHM, preserving Component 1 & 2 individual parameters
+        res.amplitude_k = comp.pk_val;
         res.v_center_kms = p[1];
-        res.v_peak_kms = pk_vel;
+        res.v_peak_kms = comp.v_peak_exact;
         res.sigma_kms = p[2];
-        res.fwhm_kms = GAUSSIAN_SIGMA_TO_FWHM * p[2];
-        res.fwhm_left_kms = res.v_center_kms - 0.5 * res.fwhm_kms;
-        res.fwhm_right_kms = res.v_center_kms + 0.5 * res.fwhm_kms;
-        res.fwhm_half_temp_k = 0.5 * res.amplitude_k;
+        res.fwhm_kms = comp.fwhm_exact;
+        res.fwhm_left_kms = comp.v_left;
+        res.fwhm_right_kms = comp.v_right;
+        res.fwhm_half_temp_k = comp.half_h;
         res.has_secondary = (p[3] > 0.04 * p[0] && (std::abs(p[4] - p[1]) > 1.5 || std::abs(p[5] - p[2]) > 1.5));
         res.amp2_k = p[3];
         res.v2_center_kms = p[4];
@@ -1072,10 +1250,10 @@ GaussianFit fit_line_profile_impl(
     const std::vector<double>& temp_k,
     const std::vector<uint8_t>& hi_window,
     LineAnalysisMethod method,
-    double f_corr_hint
+    const FitContext& ctx
 ) {
     // 1. Always run single Gaussian fit as baseline seed & fallback
-    GaussianFit base_fit = fit_gaussian_impl(vel_kms, temp_k, hi_window, f_corr_hint);
+    GaussianFit base_fit = fit_gaussian_impl(vel_kms, temp_k, hi_window, ctx);
     base_fit.method = method;
 
     const size_t n_all = std::min({vel_kms.size(), temp_k.size(), hi_window.size()});
@@ -1088,13 +1266,14 @@ GaussianFit fit_line_profile_impl(
             t_sub.push_back(temp_k[i]);
         }
     }
-    populate_nonparametric_moments(v_sub, t_sub, base_fit);
+    populate_nonparametric_moments(v_sub, t_sub, base_fit, ctx);
 
     if (v_sub.size() < 7 || method == LineAnalysisMethod::GaussianLS) {
         return base_fit;
     }
 
     const size_t m = v_sub.size();
+    const double amp_floor = ctx.amp_floor();
     auto mm_v = std::minmax_element(v_sub.begin(), v_sub.end());
     const double v_hi_min = *mm_v.first;
     const double v_hi_max = *mm_v.second;
@@ -1133,19 +1312,23 @@ GaussianFit fit_line_profile_impl(
         }
 
         // Lag-6 diff MAD thermal noise + exact kernel noise propagation
-        const double sigma_ch = estimate_lag6_thermal_rms(t_sub);
-        const double f_corr = (f_corr_hint >= 1.0) ? f_corr_hint : estimate_empirical_f_corr(t_sub);
+        const double sigma_ch = estimate_thermal_noise_mad(t_sub, ctx.window, ctx.welch_overlap, ctx.has_window_info);
+        const double f_corr = (ctx.f_corr_hint >= 1.0) ? ctx.f_corr_hint : estimate_empirical_f_corr(t_sub);
         const double smoothed_noise = sigma_ch * std::sqrt(std::min(1.0, f_corr * kernel_sum_w2));
 
-        const double n_eff = std::max(2.0, static_cast<double>(m) / std::max(1.0, f_corr));
-        const int k_eff = std::clamp(static_cast<int>(std::lround(n_eff * kernel_w0)), 3, std::max(3, static_cast<int>(m) - 1));
-        const FitGoodness good = evaluate_fit_goodness(t_sub, model_sub, k_eff, pk_v, f_corr);
+        // tr(S) = m * kernel_w0 is already resolution-invariant (do not divide by F_corr)
+        const int k_eff = std::clamp(
+            static_cast<int>(std::lround(static_cast<double>(m) * kernel_w0)),
+            3,
+            std::max(3, static_cast<int>(m) - 1)
+        );
+        const FitGoodness good = evaluate_fit_goodness(t_sub, model_sub, k_eff, pk_v, ctx);
         res.delta_bic = good.delta_bic;
         res.reduced_chi2 = good.reduced_chi2;
         res.rmse_k = std::sqrt(good.rss_fit / static_cast<double>(std::max<size_t>(1, m)));
         res.v_peak_kms = has_hi ? vel_kms[pk_i] : 0.0;
 
-        const bool sig_detected = has_hi && (pk_v > 0.05) &&
+        const bool sig_detected = has_hi && (pk_v > amp_floor) &&
                                   (smoothed_noise <= 1e-6 || pk_v > 3.0 * smoothed_noise);
         if (sig_detected) {
             res.success = true;
@@ -1153,7 +1336,7 @@ GaussianFit fit_line_profile_impl(
             res.v_center_kms = (res.moment0_k_kms > 1e-6) ? res.moment1_kms : vel_kms[pk_i];
             res.sigma_kms = (res.moment2_sigma_kms > 0.5) ? res.moment2_sigma_kms : base_fit.sigma_kms;
 
-            // Direct linear-interpolated half-maximum crossings around pk_i
+            // Direct linear-interpolated half-maximum crossings outward around pk_i
             const double half_h = 0.5 * pk_v;
             size_t li = pk_i, ri = pk_i;
             while (li > 0 && hi_window[li - 1] && res.fitted_curve[li - 1] >= half_h) --li;
@@ -1182,25 +1365,56 @@ GaussianFit fit_line_profile_impl(
         return res;
     }
 
+    // Build fallback seed directly from velocity-smoothed profile & moments when base_fit fails
+    // so multi-component & double-horned Busy profiles are never gated by single-Gaussian failure.
+    const std::vector<double> t_sm_seed = smooth_gaussian_velocity(v_sub, t_sub, std::max(1.5, 2.0 * dv_sub));
+    size_t sm_pk_idx = 0;
+    double sm_pk_val = t_sm_seed[0];
+    for (size_t i = 1; i < m; ++i) {
+        if (t_sm_seed[i] > sm_pk_val) {
+            sm_pk_val = t_sm_seed[i];
+            sm_pk_idx = i;
+        }
+    }
+    const bool has_positive_signal = base_fit.success || (sm_pk_val > amp_floor);
+
+    GaussianFit seed_fit = base_fit;
+    if (!base_fit.success && has_positive_signal) {
+        seed_fit.amplitude_k = sm_pk_val;
+        seed_fit.v_center_kms = std::clamp(v_sub[sm_pk_idx], v_hi_min, v_hi_max);
+        seed_fit.v_peak_kms = seed_fit.v_center_kms;
+        const double hm_seed = 0.5 * sm_pk_val;
+        size_t l_s = sm_pk_idx, r_s = sm_pk_idx;
+        while (l_s > 0 && t_sm_seed[l_s - 1] >= hm_seed) --l_s;
+        while (r_s + 1 < m && t_sm_seed[r_s + 1] >= hm_seed) ++r_s;
+        const double span_s = std::abs(v_sub[r_s] - v_sub[l_s]);
+        double sig_s = (r_s > l_s)
+            ? (span_s / GAUSSIAN_SIGMA_TO_FWHM)
+            : ((base_fit.moment2_sigma_kms > sig_min) ? base_fit.moment2_sigma_kms : std::max(2.0, 2.0 * dv_sub));
+        seed_fit.sigma_kms = std::clamp(sig_s, sig_min, std::min(sig_max * 0.75, 0.35 * hi_span));
+        seed_fit.fwhm_kms = GAUSSIAN_SIGMA_TO_FWHM * seed_fit.sigma_kms;
+    }
+
     // -------------------------------------------------------------------------
     // Method 2: Double Gaussian (6-parameter Levenberg-Marquardt)
     // -------------------------------------------------------------------------
-    if (method == LineAnalysisMethod::DoubleGaussian && base_fit.success) {
-        return fit_double_gaussian_from_base(vel_kms, v_sub, t_sub, v_hi_min, v_hi_max, dv_sub, base_fit, f_corr_hint);
+    if (method == LineAnalysisMethod::DoubleGaussian && has_positive_signal) {
+        return fit_double_gaussian_from_base(vel_kms, v_sub, t_sub, v_hi_min, v_hi_max, dv_sub, seed_fit, ctx);
     }
 
     // -------------------------------------------------------------------------
     // Method 6: Triple Gaussian (9-parameter Levenberg-Marquardt for multi-arm / CNM+WNM)
     // -------------------------------------------------------------------------
-    if (method == LineAnalysisMethod::TripleGaussian && base_fit.success) {
-        // Reuse base_fit directly (no redundant second fit_gaussian call)
-        GaussianFit dg_seed = fit_double_gaussian_from_base(vel_kms, v_sub, t_sub, v_hi_min, v_hi_max, dv_sub, base_fit, f_corr_hint);
-        const double dg_a1 = dg_seed.success ? dg_seed.amplitude_k : base_fit.amplitude_k;
-        const double dg_v1 = dg_seed.success ? dg_seed.v_center_kms : base_fit.v_center_kms;
-        const double dg_s1 = dg_seed.success ? dg_seed.sigma_kms : base_fit.sigma_kms;
-        const double dg_a2 = dg_seed.success ? dg_seed.amp2_k : (base_fit.amplitude_k * 0.25);
-        const double dg_v2 = dg_seed.success ? dg_seed.v2_center_kms : std::clamp(base_fit.v_center_kms + 12.0, v_hi_min, v_hi_max);
-        const double dg_s2 = dg_seed.success ? dg_seed.sigma2_kms : base_fit.sigma_kms;
+    if (method == LineAnalysisMethod::TripleGaussian && has_positive_signal) {
+        // Reuse seed_fit directly and retrieve individual Component 1/2 parameters via dg_params
+        double dg_params[6] = {};
+        GaussianFit dg_seed = fit_double_gaussian_from_base(vel_kms, v_sub, t_sub, v_hi_min, v_hi_max, dv_sub, seed_fit, ctx, dg_params);
+        const double dg_a1 = dg_seed.success ? dg_params[0] : seed_fit.amplitude_k;
+        const double dg_v1 = dg_seed.success ? dg_params[1] : seed_fit.v_center_kms;
+        const double dg_s1 = dg_seed.success ? dg_params[2] : seed_fit.sigma_kms;
+        const double dg_a2 = dg_seed.success ? dg_params[3] : (seed_fit.amplitude_k * 0.25);
+        const double dg_v2 = dg_seed.success ? dg_params[4] : std::clamp(seed_fit.v_center_kms + 12.0, v_hi_min, v_hi_max);
+        const double dg_s2 = dg_seed.success ? dg_params[5] : seed_fit.sigma_kms;
 
         // Compute smoothed 2-Gaussian residual to seed Component 3 robustly
         std::vector<double> res2(m);
@@ -1214,15 +1428,15 @@ GaussianFit fit_line_profile_impl(
         const std::vector<double> res2_sm = smooth_gaussian_velocity(v_sub, res2, std::max(1.5, 2.0 * dv_sub));
 
         double p[9] = {
-            std::max(0.10, dg_a1 * 0.90),
+            std::max(amp_floor, dg_a1 * 0.90),
             std::clamp(dg_v1, v_hi_min, v_hi_max),
             std::clamp(dg_s1, sig_min, sig_max),
-            std::max(0.10, dg_a2 * 0.90),
+            std::max(amp_floor, dg_a2 * 0.90),
             std::clamp(dg_v2, v_hi_min, v_hi_max),
             std::clamp(dg_s2, sig_min, sig_max),
-            std::max(0.10, base_fit.amplitude_k * 0.20),
-            std::clamp(base_fit.moment1_kms, v_hi_min, v_hi_max),
-            std::clamp(base_fit.sigma_kms * 1.45, std::max(1.5, sig_min), sig_max)
+            std::max(amp_floor, seed_fit.amplitude_k * 0.20),
+            std::clamp(seed_fit.moment1_kms, v_hi_min, v_hi_max),
+            std::clamp(seed_fit.sigma_kms * 1.45, std::max(1.5, sig_min), sig_max)
         };
 
         double best_res3 = -1e9;
@@ -1235,10 +1449,10 @@ GaussianFit fit_line_profile_impl(
                 best_j3 = j;
             }
         }
-        if (best_res3 > 0.05 * base_fit.amplitude_k) {
-            p[6] = std::max(0.12, best_res3);
+        if (best_res3 > 0.05 * seed_fit.amplitude_k) {
+            p[6] = std::max(amp_floor, best_res3);
             p[7] = std::clamp(v_sub[best_j3], v_hi_min, v_hi_max);
-            p[8] = std::clamp(base_fit.sigma_kms * 0.75, std::max(1.0, sig_min), std::min(50.0, sig_max));
+            p[8] = std::clamp(seed_fit.sigma_kms * 0.75, std::max(1.0, sig_min), std::min(50.0, sig_max));
         }
 
         auto eval_3g = [&](const double q[9], double v, double* c1 = nullptr, double* c2 = nullptr, double* c3 = nullptr) {
@@ -1264,7 +1478,7 @@ GaussianFit fit_line_profile_impl(
 
         double cur_chi2 = chi2_3g(p);
         double lambda = 1.0;
-        const double max_a = std::max(10.0, base_fit.amplitude_k * 2.5 + 5.0);
+        const double max_a = std::max(10.0, seed_fit.amplitude_k * 2.5 + 5.0);
 
         bool jac_valid = false;
         double JTJ_cached[9][9] = {};
@@ -1299,10 +1513,13 @@ GaussianFit fit_line_profile_impl(
                 jac_valid = true;
             }
 
+            double max_diag = 0.0;
+            for (int a = 0; a < 9; ++a) max_diag = std::max(max_diag, JTJ_cached[a][a]);
+            const double diag_floor = 1e-6 * max_diag + 1e-12;
             double A_damped[9][9] = {};
             for (int a = 0; a < 9; ++a) {
                 for (int b = 0; b < 9; ++b) A_damped[a][b] = JTJ_cached[a][b];
-                A_damped[a][a] += lambda * (JTJ_cached[a][a] + 1e-3);
+                A_damped[a][a] += lambda * (JTJ_cached[a][a] + diag_floor);
             }
 
             double delta[9] = {};
@@ -1314,7 +1531,7 @@ GaussianFit fit_line_profile_impl(
 
             double step_scale = 1.0;
             for (int a_idx : {0, 3, 6}) {
-                const double lim = 0.5 * std::max(0.2, p[a_idx]);
+                const double lim = 0.5 * std::max(2.0 * amp_floor, p[a_idx]);
                 if (std::abs(delta[a_idx]) > lim) step_scale = std::min(step_scale, lim / std::abs(delta[a_idx]));
             }
             for (int c_idx : {1, 4, 7}) {
@@ -1325,13 +1542,13 @@ GaussianFit fit_line_profile_impl(
             }
 
             double cand[9] = {
-                std::clamp(p[0] + step_scale * delta[0], 0.05, max_a),
+                std::clamp(p[0] + step_scale * delta[0], 0.5 * amp_floor, max_a),
                 std::clamp(p[1] + step_scale * delta[1], v_hi_min, v_hi_max),
                 std::clamp(p[2] + step_scale * delta[2], sig_min, sig_max),
-                std::clamp(p[3] + step_scale * delta[3], 0.02, max_a),
+                std::clamp(p[3] + step_scale * delta[3], 0.25 * amp_floor, max_a),
                 std::clamp(p[4] + step_scale * delta[4], v_hi_min, v_hi_max),
                 std::clamp(p[5] + step_scale * delta[5], sig_min, sig_max),
-                std::clamp(p[6] + step_scale * delta[6], 0.02, max_a),
+                std::clamp(p[6] + step_scale * delta[6], 0.25 * amp_floor, max_a),
                 std::clamp(p[7] + step_scale * delta[7], v_hi_min, v_hi_max),
                 std::clamp(p[8] + step_scale * delta[8], sig_min, sig_max)
             };
@@ -1360,34 +1577,38 @@ GaussianFit fit_line_profile_impl(
         if (p[6] > p[0]) swap_comp(0, 2);
         if (p[6] > p[3]) swap_comp(1, 2);
 
+        // Dense 401-point composite curve evaluation for exact peak & composite FWHM
+        const double grid_lo = std::min({p[1] - 4.5 * p[2], p[4] - 4.5 * p[5], p[7] - 4.5 * p[8]});
+        const double grid_hi = std::max({p[1] + 4.5 * p[2], p[4] + 4.5 * p[5], p[7] + 4.5 * p[8]});
+        const DensePeakFwhm comp = measure_dense_peak_and_fwhm(
+            [&](double v) { return eval_3g(p, v); },
+            grid_lo, grid_hi, p[1], GAUSSIAN_SIGMA_TO_FWHM * p[2], amp_floor
+        );
+
         std::vector<double> model_sub(m);
-        double pk_val = -1e9;
-        double pk_vel = p[1];
         for (size_t i = 0; i < m; ++i) {
             model_sub[i] = eval_3g(p, v_sub[i]);
-            if (model_sub[i] > pk_val) {
-                pk_val = model_sub[i];
-                pk_vel = v_sub[i];
-            }
         }
-        const FitGoodness good = evaluate_fit_goodness(t_sub, model_sub, 9, std::max(p[0], pk_val), f_corr_hint);
+        const double peak_eval = std::max(p[0], comp.pk_val);
+        const FitGoodness good = evaluate_fit_goodness(t_sub, model_sub, 9, peak_eval, ctx);
 
-        GaussianFit res = base_fit;
+        GaussianFit res = seed_fit;
         res.method = LineAnalysisMethod::TripleGaussian;
         res.delta_bic = good.delta_bic;
         res.reduced_chi2 = good.reduced_chi2;
         res.rmse_k = std::sqrt(cur_chi2 / static_cast<double>(std::max<size_t>(1, m)));
-        res.success = good.passes_bic && (p[0] > 0.05);
+        res.success = good.passes_bic && (peak_eval > amp_floor);
 
         if (res.success) {
-            res.amplitude_k = p[0];
+            // Composite curve peak & composite FWHM, preserving Component 1/2/3 individual parameters
+            res.amplitude_k = comp.pk_val;
             res.v_center_kms = p[1];
-            res.v_peak_kms = pk_vel;
+            res.v_peak_kms = comp.v_peak_exact;
             res.sigma_kms = p[2];
-            res.fwhm_kms = GAUSSIAN_SIGMA_TO_FWHM * p[2];
-            res.fwhm_left_kms = res.v_center_kms - 0.5 * res.fwhm_kms;
-            res.fwhm_right_kms = res.v_center_kms + 0.5 * res.fwhm_kms;
-            res.fwhm_half_temp_k = 0.5 * res.amplitude_k;
+            res.fwhm_kms = comp.fwhm_exact;
+            res.fwhm_left_kms = comp.v_left;
+            res.fwhm_right_kms = comp.v_right;
+            res.fwhm_half_temp_k = comp.half_h;
 
             res.has_secondary = (p[3] > 0.04 * p[0] &&
                 (std::abs(p[4] - p[1]) > 1.5 || std::abs(p[5] - p[2]) > 1.5));
@@ -1509,10 +1730,13 @@ GaussianFit fit_line_profile_impl(
                 jac_valid = true;
             }
 
+            double max_diag = 0.0;
+            for (int a = 0; a < 4; ++a) max_diag = std::max(max_diag, JTJ_cached[a][a]);
+            const double diag_floor = 1e-6 * max_diag + 1e-12;
             double A_damped[9][9] = {};
             for (int a = 0; a < 4; ++a) {
                 for (int b = 0; b < 4; ++b) A_damped[a][b] = JTJ_cached[a][b];
-                A_damped[a][a] += lambda * (JTJ_cached[a][a] + 1e-3);
+                A_damped[a][a] += lambda * (JTJ_cached[a][a] + diag_floor);
             }
 
             double delta[9] = {};
@@ -1523,14 +1747,14 @@ GaussianFit fit_line_profile_impl(
             }
 
             double step_scale = 1.0;
-            const double lim_a = 0.5 * std::max(0.2, p[0]);
+            const double lim_a = 0.5 * std::max(2.0 * amp_floor, p[0]);
             if (std::abs(delta[0]) > lim_a)      step_scale = std::min(step_scale, lim_a / std::abs(delta[0]));
             if (std::abs(delta[1]) > 5.0)        step_scale = std::min(step_scale, 5.0 / std::abs(delta[1]));
             if (std::abs(delta[2]) > 0.5 * p[2]) step_scale = std::min(step_scale, (0.5 * p[2]) / std::abs(delta[2]));
             if (std::abs(delta[3]) > 0.25)       step_scale = std::min(step_scale, 0.25 / std::abs(delta[3]));
 
             double cand[4] = {
-                std::clamp(p[0] + step_scale * delta[0], 0.05, max_a),
+                std::clamp(p[0] + step_scale * delta[0], 0.5 * amp_floor, max_a),
                 std::clamp(p[1] + step_scale * delta[1], v_hi_min, v_hi_max),
                 std::clamp(p[2] + step_scale * delta[2], sig_min, sig_max),
                 std::clamp(p[3] + step_scale * delta[3], 0.0, 1.0)
@@ -1552,14 +1776,14 @@ GaussianFit fit_line_profile_impl(
 
         std::vector<double> model_sub(m);
         for (size_t i = 0; i < m; ++i) model_sub[i] = eval_voigt(p, v_sub[i]);
-        const FitGoodness good = evaluate_fit_goodness(t_sub, model_sub, 4, p[0], f_corr_hint);
+        const FitGoodness good = evaluate_fit_goodness(t_sub, model_sub, 4, p[0], ctx);
 
         GaussianFit res = base_fit;
         res.method = LineAnalysisMethod::VoigtProfile;
         res.delta_bic = good.delta_bic;
         res.reduced_chi2 = good.reduced_chi2;
         res.rmse_k = std::sqrt(cur_chi2 / static_cast<double>(std::max<size_t>(1, m)));
-        res.success = good.passes_bic && (p[0] > 0.05);
+        res.success = good.passes_bic && (p[0] > amp_floor);
 
         if (res.success) {
             res.amplitude_k = p[0];
@@ -1671,10 +1895,13 @@ GaussianFit fit_line_profile_impl(
                 jac_valid = true;
             }
 
+            double max_diag = 0.0;
+            for (int a = 0; a < 5; ++a) max_diag = std::max(max_diag, JTJ_cached[a][a]);
+            const double diag_floor = 1e-6 * max_diag + 1e-12;
             double A_damped[9][9] = {};
             for (int a = 0; a < 5; ++a) {
                 for (int b = 0; b < 5; ++b) A_damped[a][b] = JTJ_cached[a][b];
-                A_damped[a][a] += lambda * (JTJ_cached[a][a] + 1e-3);
+                A_damped[a][a] += lambda * (JTJ_cached[a][a] + diag_floor);
             }
 
             double delta[9] = {};
@@ -1685,7 +1912,7 @@ GaussianFit fit_line_profile_impl(
             }
 
             double step_scale = 1.0;
-            const double lim_a = 0.5 * std::max(0.2, p[0]);
+            const double lim_a = 0.5 * std::max(2.0 * amp_floor, p[0]);
             if (std::abs(delta[0]) > lim_a)      step_scale = std::min(step_scale, lim_a / std::abs(delta[0]));
             if (std::abs(delta[1]) > 5.0)        step_scale = std::min(step_scale, 5.0 / std::abs(delta[1]));
             if (std::abs(delta[2]) > 0.4 * p[2]) step_scale = std::min(step_scale, (0.4 * p[2]) / std::abs(delta[2]));
@@ -1694,7 +1921,7 @@ GaussianFit fit_line_profile_impl(
 
             // Clamp |h3|, |h4| <= 0.25 to prevent unphysical negative wing lobes
             double cand[5] = {
-                std::clamp(p[0] + step_scale * delta[0], 0.05, max_a),
+                std::clamp(p[0] + step_scale * delta[0], 0.5 * amp_floor, max_a),
                 std::clamp(p[1] + step_scale * delta[1], v_hi_min, v_hi_max),
                 std::clamp(p[2] + step_scale * delta[2], sig_min, sig_max),
                 std::clamp(p[3] + step_scale * delta[3], -0.25, 0.25),
@@ -1715,80 +1942,32 @@ GaussianFit fit_line_profile_impl(
             }
         }
 
-        // Dense 401-point evaluation for exact curve peak velocity and inward-flank FWHM
-        constexpr int kGridN = 401;
-        const double v_lo = p[1] - 4.5 * p[2];
-        const double v_hi = p[1] + 4.5 * p[2];
-        const double v_step = (v_hi - v_lo) / (kGridN - 1);
-        double gh_vals[kGridN];
-        int pk_idx = kGridN / 2;
-        double pk_val = -1e9;
-        for (int g = 0; g < kGridN; ++g) {
-            gh_vals[g] = eval_gh(p, v_lo + g * v_step);
-            if (gh_vals[g] > pk_val) {
-                pk_val = gh_vals[g];
-                pk_idx = g;
-            }
-        }
-        double v_peak_exact = v_lo + pk_idx * v_step;
-        if (pk_idx > 0 && pk_idx + 1 < kGridN) {
-            const double ym = gh_vals[pk_idx - 1], y0 = gh_vals[pk_idx], yp = gh_vals[pk_idx + 1];
-            const double denom = ym - 2.0 * y0 + yp;
-            if (std::abs(denom) > 1e-12) {
-                const double frac = std::clamp(0.5 * (ym - yp) / denom, -0.5, 0.5);
-                v_peak_exact = v_lo + (static_cast<double>(pk_idx) + frac) * v_step;
-            }
-        }
-
-        double fwhm_exact = GAUSSIAN_SIGMA_TO_FWHM * p[2];
-        double v_left = p[1] - 0.5 * fwhm_exact;
-        double v_right = p[1] + 0.5 * fwhm_exact;
-        const double half_h = 0.5 * pk_val;
-        if (pk_val > 0.05) {
-            // Inward flank search captures full outer width cleanly on boxy (h4 < 0) profiles
-            int l_g = 0;
-            while (l_g + 1 < kGridN && gh_vals[l_g] < half_h) ++l_g;
-            int r_g = kGridN - 1;
-            while (r_g > 0 && gh_vals[r_g] < half_h) --r_g;
-
-            auto grid_v = [&](int idx) { return v_lo + idx * v_step; };
-            if (l_g > 0 && l_g < kGridN) {
-                const double y0 = gh_vals[l_g - 1], y1 = gh_vals[l_g];
-                const double t = (std::abs(y1 - y0) > 1e-12) ? std::clamp((half_h - y0) / (y1 - y0), 0.0, 1.0) : 0.0;
-                v_left = grid_v(l_g - 1) + t * v_step;
-            } else {
-                v_left = grid_v(l_g);
-            }
-            if (r_g >= 0 && r_g + 1 < kGridN) {
-                const double y0 = gh_vals[r_g], y1 = gh_vals[r_g + 1];
-                const double t = (std::abs(y1 - y0) > 1e-12) ? std::clamp((half_h - y0) / (y1 - y0), 0.0, 1.0) : 0.0;
-                v_right = grid_v(r_g) + t * v_step;
-            } else {
-                v_right = grid_v(r_g);
-            }
-            if (v_right > v_left) fwhm_exact = v_right - v_left;
-        }
+        // Dense 401-point evaluation for exact parabolic curve peak (pk_val & v_peak_exact) and inward-flank FWHM
+        const DensePeakFwhm gh_pf = measure_dense_peak_and_fwhm(
+            [&](double v) { return eval_gh(p, v); },
+            p[1] - 4.5 * p[2], p[1] + 4.5 * p[2], p[1], GAUSSIAN_SIGMA_TO_FWHM * p[2], amp_floor
+        );
 
         std::vector<double> model_sub(m);
         for (size_t i = 0; i < m; ++i) model_sub[i] = eval_gh(p, v_sub[i]);
-        const FitGoodness good = evaluate_fit_goodness(t_sub, model_sub, 5, pk_val, f_corr_hint);
+        const FitGoodness good = evaluate_fit_goodness(t_sub, model_sub, 5, gh_pf.pk_val, ctx);
 
         GaussianFit res = base_fit;
         res.method = LineAnalysisMethod::GaussHermite;
         res.delta_bic = good.delta_bic;
         res.reduced_chi2 = good.reduced_chi2;
         res.rmse_k = std::sqrt(cur_chi2 / static_cast<double>(std::max<size_t>(1, m)));
-        res.success = good.passes_bic && (pk_val > 0.05);
+        res.success = good.passes_bic && (gh_pf.pk_val > amp_floor);
 
         if (res.success) {
-            res.amplitude_k = pk_val;
+            res.amplitude_k = gh_pf.pk_val;
             res.v_center_kms = p[1];
-            res.v_peak_kms = v_peak_exact;
+            res.v_peak_kms = gh_pf.v_peak_exact;
             res.sigma_kms = p[2];
-            res.fwhm_kms = fwhm_exact;
-            res.fwhm_left_kms = v_left;
-            res.fwhm_right_kms = v_right;
-            res.fwhm_half_temp_k = half_h;
+            res.fwhm_kms = gh_pf.fwhm_exact;
+            res.fwhm_left_kms = gh_pf.v_left;
+            res.fwhm_right_kms = gh_pf.v_right;
+            res.fwhm_half_temp_k = gh_pf.half_h;
             res.gh_h3 = p[3];
             res.gh_h4 = p[4];
             res.fitted_curve.resize(n_all);
@@ -1813,34 +1992,51 @@ GaussianFit fit_line_profile_impl(
     // B(v) = (a / 4) * [erf(b1 * (w + dv)) + 1] * [erf(b2 * (w - dv)) + 1] * (1 + c_tilde * (dv / w)^2)
     // 6 parameters: p = [a, v0, w, b1, b2, c_tilde]
     // -------------------------------------------------------------------------
-    if (method == LineAnalysisMethod::BusyFunction && base_fit.success) {
-        const double v0_seed = std::clamp(
-            (base_fit.moment0_k_kms > 1e-3) ? base_fit.moment1_kms : base_fit.v_center_kms,
-            v_hi_min, v_hi_max
-        );
-        const double sig_seed = (base_fit.moment2_sigma_kms > 1.0) ? base_fit.moment2_sigma_kms : base_fit.sigma_kms;
+    if (method == LineAnalysisMethod::BusyFunction && has_positive_signal) {
         const double w_min = std::max(1.0, dv_sub);
         const double w_max = std::min(160.0, std::max(10.0, 0.8 * hi_span));
-        const double w_seed = std::clamp(0.5 * GAUSSIAN_SIGMA_TO_FWHM * sig_seed, w_min, std::min(120.0, 0.45 * hi_span));
-        const double b_seed = std::clamp(2.0 / std::max(1.0, base_fit.sigma_kms), 0.05, 1.5);
 
         // Seed double-horn / central trough from velocity-smoothed profile (immune to raw single-bin spikes)
-        const std::vector<double> t_sm = smooth_gaussian_velocity(v_sub, t_sub, std::max(1.5, 2.0 * dv_sub));
+        const double max_sm_t = sm_pk_val;
+        double v0_seed = std::clamp(
+            (seed_fit.moment0_k_kms > 1e-3) ? seed_fit.moment1_kms : seed_fit.v_center_kms,
+            v_hi_min, v_hi_max
+        );
+        double sig_seed = (seed_fit.moment2_sigma_kms > 1.0) ? seed_fit.moment2_sigma_kms : seed_fit.sigma_kms;
+        double w_seed = std::clamp(0.5 * GAUSSIAN_SIGMA_TO_FWHM * sig_seed, w_min, std::min(120.0, 0.45 * hi_span));
+        double b_seed = std::clamp(2.0 / std::max(1.0, seed_fit.sigma_kms), 0.05, 1.5);
+
+        if (!base_fit.success && max_sm_t > amp_floor) {
+            // For deep double-horned profiles where single-Gaussian failed, bracket outer flanks directly
+            const double outer_thr = 0.35 * max_sm_t;
+            size_t o_lo = 0;
+            while (o_lo + 1 < m && t_sm_seed[o_lo] < outer_thr) ++o_lo;
+            size_t o_hi = m - 1;
+            while (o_hi > 0 && t_sm_seed[o_hi] < outer_thr) --o_hi;
+            if (o_hi > o_lo) {
+                const double v_a = std::min(v_sub[o_lo], v_sub[o_hi]);
+                const double v_b = std::max(v_sub[o_lo], v_sub[o_hi]);
+                v0_seed = std::clamp(0.5 * (v_a + v_b), v_hi_min, v_hi_max);
+                w_seed = std::clamp(0.5 * (v_b - v_a), w_min, std::min(120.0, 0.48 * hi_span));
+                b_seed = std::clamp(2.0 / std::max(1.0, 0.35 * w_seed), 0.05, 1.5);
+            }
+        }
+
         double center_temp = 0.0;
         int center_cnt = 0;
-        double max_sm_t = 0.0;
         for (size_t i = 0; i < m; ++i) {
-            if (t_sm[i] > max_sm_t) max_sm_t = t_sm[i];
             if (std::abs(v_sub[i] - v0_seed) < 0.25 * w_seed) {
-                center_temp += t_sm[i];
+                center_temp += t_sm_seed[i];
                 ++center_cnt;
             }
         }
         if (center_cnt > 0) center_temp /= static_cast<double>(center_cnt);
-        const bool has_trough = (center_cnt > 0 && max_sm_t > 0.05 && center_temp < 0.85 * max_sm_t);
-        const double a_seed = has_trough ? std::max(0.2, center_temp) : std::max(0.2, std::max(base_fit.amplitude_k, max_sm_t));
+        const bool has_trough = (center_cnt > 0 && max_sm_t > amp_floor && center_temp < 0.85 * max_sm_t);
+        const double a_seed = has_trough
+            ? std::max(amp_floor, center_temp)
+            : std::max(amp_floor, std::max(seed_fit.amplitude_k, max_sm_t));
         const double c_tilde_seed = has_trough
-            ? std::clamp((max_sm_t / std::max(0.2, a_seed) - 1.0) / 0.6, 0.05, 2.5)
+            ? std::clamp((max_sm_t / std::max(amp_floor, a_seed) - 1.0) / 0.6, 0.05, 2.5)
             : 0.05;
 
         double p[6] = { a_seed, v0_seed, w_seed, b_seed, b_seed, c_tilde_seed };
@@ -1864,7 +2060,7 @@ GaussianFit fit_line_profile_impl(
 
         double cur_chi2 = chi2_busy(p);
         double lambda = 1.0;
-        const double max_a = std::max(15.0, std::max(max_sm_t, base_fit.amplitude_k) * 3.0 + 5.0);
+        const double max_a = std::max(15.0, std::max(max_sm_t, seed_fit.amplitude_k) * 3.0 + 5.0);
 
         bool jac_valid = false;
         double JTJ_cached[9][9] = {};
@@ -1915,10 +2111,13 @@ GaussianFit fit_line_profile_impl(
                 jac_valid = true;
             }
 
+            double max_diag = 0.0;
+            for (int a = 0; a < 6; ++a) max_diag = std::max(max_diag, JTJ_cached[a][a]);
+            const double diag_floor = 1e-6 * max_diag + 1e-12;
             double A_damped[9][9] = {};
             for (int a = 0; a < 6; ++a) {
                 for (int b = 0; b < 6; ++b) A_damped[a][b] = JTJ_cached[a][b];
-                A_damped[a][a] += lambda * (JTJ_cached[a][a] + 1e-3);
+                A_damped[a][a] += lambda * (JTJ_cached[a][a] + diag_floor);
             }
 
             double delta[9] = {};
@@ -1929,7 +2128,7 @@ GaussianFit fit_line_profile_impl(
             }
 
             double step_scale = 1.0;
-            const double lim_a = 0.5 * std::max(0.2, p[0]);
+            const double lim_a = 0.5 * std::max(2.0 * amp_floor, p[0]);
             if (std::abs(delta[0]) > lim_a)       step_scale = std::min(step_scale, lim_a / std::abs(delta[0]));
             if (std::abs(delta[1]) > 5.0)         step_scale = std::min(step_scale, 5.0 / std::abs(delta[1]));
             if (std::abs(delta[2]) > 0.4 * p[2])  step_scale = std::min(step_scale, (0.4 * p[2]) / std::abs(delta[2]));
@@ -1938,7 +2137,7 @@ GaussianFit fit_line_profile_impl(
             if (std::abs(delta[5]) > 0.5)         step_scale = std::min(step_scale, 0.5 / std::abs(delta[5]));
 
             double cand[6] = {
-                std::clamp(p[0] + step_scale * delta[0], 0.05, max_a),
+                std::clamp(p[0] + step_scale * delta[0], 0.5 * amp_floor, max_a),
                 std::clamp(p[1] + step_scale * delta[1], v_hi_min, v_hi_max),
                 std::clamp(p[2] + step_scale * delta[2], w_min, w_max),
                 std::clamp(p[3] + step_scale * delta[3], 0.02, 5.0),
@@ -1961,72 +2160,35 @@ GaussianFit fit_line_profile_impl(
         }
 
         // Dense 401-point evaluation with guaranteed-decayed flank bounds so l_g/r_g always cross cleanly
-        constexpr int kGridN = 401;
         const double left_span  = std::max(25.0, 1.25 * (p[2] + 6.0 / std::max(0.02, p[3])));
         const double right_span = std::max(25.0, 1.25 * (p[2] + 6.0 / std::max(0.02, p[4])));
         const double v_lo = p[1] - std::min(500.0, left_span);
         const double v_hi = p[1] + std::min(500.0, right_span);
-        const double v_step = (v_hi - v_lo) / (kGridN - 1);
-        double bf_vals[kGridN];
-        double pk_val = -1e9;
-        int pk_idx = kGridN / 2;
-        for (int g = 0; g < kGridN; ++g) {
-            bf_vals[g] = eval_busy(p, v_lo + g * v_step);
-            if (bf_vals[g] > pk_val) {
-                pk_val = bf_vals[g];
-                pk_idx = g;
-            }
-        }
-        const double v_peak_exact = v_lo + pk_idx * v_step;
-
-        double fwhm_exact = 2.0 * p[2];
-        double v_left = p[1] - p[2];
-        double v_right = p[1] + p[2];
-        const double half_h = 0.5 * pk_val;
-        if (pk_val > 0.05) {
-            int l_g = 0;
-            while (l_g + 1 < kGridN && bf_vals[l_g] < half_h) ++l_g;
-            int r_g = kGridN - 1;
-            while (r_g > 0 && bf_vals[r_g] < half_h) --r_g;
-
-            auto grid_v = [&](int idx) { return v_lo + idx * v_step; };
-            if (l_g > 0 && l_g < kGridN) {
-                const double y0 = bf_vals[l_g - 1], y1 = bf_vals[l_g];
-                const double t = (std::abs(y1 - y0) > 1e-12) ? std::clamp((half_h - y0) / (y1 - y0), 0.0, 1.0) : 0.0;
-                v_left = grid_v(l_g - 1) + t * v_step;
-            } else {
-                v_left = grid_v(l_g);
-            }
-            if (r_g >= 0 && r_g + 1 < kGridN) {
-                const double y0 = bf_vals[r_g], y1 = bf_vals[r_g + 1];
-                const double t = (std::abs(y1 - y0) > 1e-12) ? std::clamp((half_h - y0) / (y1 - y0), 0.0, 1.0) : 0.0;
-                v_right = grid_v(r_g) + t * v_step;
-            } else {
-                v_right = grid_v(r_g);
-            }
-            if (v_right > v_left) fwhm_exact = v_right - v_left;
-        }
+        const DensePeakFwhm bf_pf = measure_dense_peak_and_fwhm(
+            [&](double v) { return eval_busy(p, v); },
+            v_lo, v_hi, p[1], 2.0 * p[2], amp_floor
+        );
 
         std::vector<double> model_sub(m);
         for (size_t i = 0; i < m; ++i) model_sub[i] = eval_busy(p, v_sub[i]);
-        const FitGoodness good = evaluate_fit_goodness(t_sub, model_sub, 6, pk_val, f_corr_hint);
+        const FitGoodness good = evaluate_fit_goodness(t_sub, model_sub, 6, bf_pf.pk_val, ctx);
 
-        GaussianFit res = base_fit;
+        GaussianFit res = seed_fit;
         res.method = LineAnalysisMethod::BusyFunction;
         res.delta_bic = good.delta_bic;
         res.reduced_chi2 = good.reduced_chi2;
         res.rmse_k = std::sqrt(cur_chi2 / static_cast<double>(std::max<size_t>(1, m)));
-        res.success = good.passes_bic && (pk_val > 0.05);
+        res.success = good.passes_bic && (bf_pf.pk_val > amp_floor);
 
         if (res.success) {
-            res.amplitude_k = pk_val;
+            res.amplitude_k = bf_pf.pk_val;
             res.v_center_kms = p[1];
-            res.v_peak_kms = v_peak_exact;
-            res.fwhm_kms = fwhm_exact;
-            res.sigma_kms = fwhm_exact / GAUSSIAN_SIGMA_TO_FWHM;
-            res.fwhm_left_kms = v_left;
-            res.fwhm_right_kms = v_right;
-            res.fwhm_half_temp_k = half_h;
+            res.v_peak_kms = bf_pf.v_peak_exact;
+            res.fwhm_kms = bf_pf.fwhm_exact;
+            res.sigma_kms = bf_pf.fwhm_exact / GAUSSIAN_SIGMA_TO_FWHM;
+            res.fwhm_left_kms = bf_pf.v_left;
+            res.fwhm_right_kms = bf_pf.v_right;
+            res.fwhm_half_temp_k = bf_pf.half_h;
             res.busy_half_width_kms = p[2];
             res.busy_flank_b1 = p[3];
             res.busy_flank_b2 = p[4];
@@ -2071,7 +2233,8 @@ GaussianFit Astrophysics::fit_gaussian(
     for (size_t i = 0; i < hi_window.size(); ++i) {
         mask[i] = hi_window[i] ? 1 : 0;
     }
-    return fit_gaussian_impl(vel_kms, temp_k, mask, 0.0);
+    FitContext ctx;
+    return fit_gaussian_impl(vel_kms, temp_k, mask, ctx);
 }
 
 GaussianFit Astrophysics::fit_gaussian(
@@ -2079,7 +2242,8 @@ GaussianFit Astrophysics::fit_gaussian(
     const std::vector<double>& temp_k,
     const std::vector<uint8_t>& hi_window
 ) {
-    return fit_gaussian_impl(vel_kms, temp_k, hi_window, 0.0);
+    FitContext ctx;
+    return fit_gaussian_impl(vel_kms, temp_k, hi_window, ctx);
 }
 
 GaussianFit Astrophysics::fit_line_profile(
@@ -2088,7 +2252,8 @@ GaussianFit Astrophysics::fit_line_profile(
     const std::vector<uint8_t>& hi_window,
     LineAnalysisMethod method
 ) {
-    return fit_line_profile_impl(vel_kms, temp_k, hi_window, method, 0.0);
+    FitContext ctx;
+    return fit_line_profile_impl(vel_kms, temp_k, hi_window, method, ctx);
 }
 
 AstrophysicalMetrics Astrophysics::calculate_metrics(
@@ -2097,7 +2262,10 @@ AstrophysicalMetrics Astrophysics::calculate_metrics(
     const std::vector<double>& calibrated_k,
     const std::vector<double>& calibrated_db,
     const AstroConfig& config,
-    const std::vector<uint8_t>* effective_passband_mask
+    const std::vector<uint8_t>* effective_passband_mask,
+    const std::vector<uint8_t>* effective_hi_mask,
+    const std::vector<uint8_t>* flagged_mask,
+    double integration_time_s
 ) {
     AstrophysicalMetrics m;
     const int nfft = static_cast<int>(freqs_mhz.size());
@@ -2108,12 +2276,32 @@ AstrophysicalMetrics Astrophysics::calculate_metrics(
         return m;
     }
 
-    const double hi_half_mhz = config.hi_protection_half_width_khz / 1e3;
+    const bool has_flagged = (flagged_mask != nullptr && flagged_mask->size() == static_cast<size_t>(nfft));
+    auto is_flagged = [&](int i) -> bool {
+        return has_flagged && ((*flagged_mask)[static_cast<size_t>(i)] != 0);
+    };
+
+    // Primary H I analysis window: prefer data-driven effective_hi_mask when provided
     std::vector<uint8_t> hi_window(nfft, 0);
-    for (int i = 0; i < nfft; ++i) {
-        if (freqs_mhz[i] >= (HYDROGEN_REST_FREQ_MHZ - hi_half_mhz) &&
-            freqs_mhz[i] <= (HYDROGEN_REST_FREQ_MHZ + hi_half_mhz)) {
-            hi_window[i] = 1;
+    bool has_custom_hi_mask = false;
+    if (effective_hi_mask != nullptr && effective_hi_mask->size() == static_cast<size_t>(nfft)) {
+        int custom_cnt = 0;
+        for (int i = 0; i < nfft; ++i) {
+            if ((*effective_hi_mask)[static_cast<size_t>(i)] != 0) {
+                hi_window[i] = 1;
+                ++custom_cnt;
+            }
+        }
+        has_custom_hi_mask = (custom_cnt >= 3);
+    }
+    if (!has_custom_hi_mask) {
+        std::fill(hi_window.begin(), hi_window.end(), 0);
+        const double hi_half_mhz = config.hi_protection_half_width_khz / 1e3;
+        for (int i = 0; i < nfft; ++i) {
+            if (freqs_mhz[i] >= (HYDROGEN_REST_FREQ_MHZ - hi_half_mhz) &&
+                freqs_mhz[i] <= (HYDROGEN_REST_FREQ_MHZ + hi_half_mhz)) {
+                hi_window[i] = 1;
+            }
         }
     }
 
@@ -2131,12 +2319,12 @@ AstrophysicalMetrics Astrophysics::calculate_metrics(
         }
     }
 
-    // Clean off-line noise region inside effective passband & [-local_baseline_outer_kms, +local_baseline_outer_kms]
+    // Clean off-line noise region inside effective passband, excluding H I window & flagged DC/RFI bins
     const double outer_kms = std::max(config.line_free_velocity_kms + 10.0, config.local_baseline_outer_kms);
     std::vector<uint8_t> off_line_mask(nfft, 0);
     int off_line_count = 0;
     for (int i = 0; i < nfft; ++i) {
-        if (passband_mask[i] && !hi_window[i] &&
+        if (passband_mask[i] && !hi_window[i] && !is_flagged(i) &&
             std::isfinite(calibrated_k[i]) && std::isfinite(calibrated_db[i])) {
             const double av = std::abs(vel_kms[i]);
             if (av >= config.line_free_velocity_kms && av <= outer_kms) {
@@ -2147,11 +2335,22 @@ AstrophysicalMetrics Astrophysics::calculate_metrics(
     }
 
     if (off_line_count < 16) {
-        // Fallback: entire effective passband excluding H I window (still excludes IF skirts!)
+        // Fallback: entire effective passband excluding H I window & flagged bins (still excludes IF skirts!)
         std::fill(off_line_mask.begin(), off_line_mask.end(), 0);
         off_line_count = 0;
         for (int i = 0; i < nfft; ++i) {
-            if (passband_mask[i] && !hi_window[i] &&
+            if (passband_mask[i] && !hi_window[i] && !is_flagged(i) &&
+                std::isfinite(calibrated_k[i]) && std::isfinite(calibrated_db[i])) {
+                off_line_mask[i] = 1;
+                ++off_line_count;
+            }
+        }
+    }
+    if (off_line_count < 4) {
+        std::fill(off_line_mask.begin(), off_line_mask.end(), 0);
+        off_line_count = 0;
+        for (int i = 0; i < nfft; ++i) {
+            if (!hi_window[i] && !is_flagged(i) &&
                 std::isfinite(calibrated_k[i]) && std::isfinite(calibrated_db[i])) {
                 off_line_mask[i] = 1;
                 ++off_line_count;
@@ -2177,9 +2376,11 @@ AstrophysicalMetrics Astrophysics::calculate_metrics(
         }
     }
 
-    // 1. Exact window bin-correlation factor & thermal vs off-line noise decomposition
-    m.window_corr_factor = window_corr_factor(config.window);
-    m.thermal_noise_std_k = estimate_lag6_thermal_rms(calibrated_k, off_line_mask);
+    // 1. Shared Welch-aware window correlation factor, thermal/off-line noise, & radiometer floor
+    m.window_corr_factor = astro::window_corr_factor(config.window, config.enable_welch_overlap);
+    m.thermal_noise_std_k = estimate_thermal_noise_mad(
+        calibrated_k, off_line_mask, config.window, config.enable_welch_overlap, true
+    );
     m.off_line_rms_k = calc_robust_rms(free_k);
     m.noise_std_k = m.off_line_rms_k;
     m.noise_std_db = calc_robust_rms(free_db);
@@ -2189,23 +2390,59 @@ AstrophysicalMetrics Astrophysics::calculate_metrics(
         ? (m.off_line_rms_k / m.thermal_noise_std_k)
         : 1.0;
 
-    // 2. Raw single-bin peak inside H I window
+    double df_hz = 0.0;
+    if (nfft > 1) {
+        const double raw_df = std::abs(freqs_mhz[1] - freqs_mhz[0]) * 1e6;
+        if (std::isfinite(raw_df) && raw_df > 0.0) {
+            df_hz = raw_df;
+        }
+    }
+    if (df_hz <= 0.0 && std::isfinite(config.sample_rate_hz) && config.sample_rate_hz > 0.0) {
+        df_hz = config.sample_rate_hz / static_cast<double>(std::max(1, nfft));
+    }
+    if (std::isfinite(integration_time_s) && integration_time_s > 0.0 &&
+        df_hz > 0.0 && std::isfinite(config.system_temp_k) && config.system_temp_k > 0.0) {
+        const double g_welch = astro::window_welch_gain(config.window, config.enable_welch_overlap);
+        m.radiometer_noise_std_k = config.system_temp_k /
+            std::sqrt(std::max(1e-18, g_welch * df_hz * integration_time_s));
+    } else {
+        m.radiometer_noise_std_k = 0.0;
+    }
+
+    // 2. Raw single-bin peak inside H I window (keeping grid alignment for matched filter)
     int peak_idx = nfft / 2;
     double max_k = -std::numeric_limits<double>::infinity();
     bool found_peak = false;
     std::vector<double> v_hi, t_hi;
+    std::vector<uint8_t> hi_valid;
     v_hi.reserve(nfft);
     t_hi.reserve(nfft);
+    hi_valid.reserve(nfft);
     for (int i = 0; i < nfft; ++i) {
         if (hi_window[i] && std::isfinite(calibrated_k[i]) && std::isfinite(vel_kms[i])) {
+            const uint8_t ok = is_flagged(i) ? 0 : 1;
             v_hi.push_back(vel_kms[i]);
             t_hi.push_back(calibrated_k[i]);
-            if (calibrated_k[i] > max_k) {
+            hi_valid.push_back(ok);
+            if (ok && calibrated_k[i] > max_k) {
                 max_k = calibrated_k[i];
                 peak_idx = i;
                 found_peak = true;
             }
         }
+    }
+    // Fallback if all bins inside hi_window were flagged
+    if (!found_peak) {
+        for (int i = 0; i < nfft; ++i) {
+            if (hi_window[i] && std::isfinite(calibrated_k[i]) && std::isfinite(vel_kms[i])) {
+                if (calibrated_k[i] > max_k) {
+                    max_k = calibrated_k[i];
+                    peak_idx = i;
+                    found_peak = true;
+                }
+            }
+        }
+        std::fill(hi_valid.begin(), hi_valid.end(), 1);
     }
 
     if (found_peak) {
@@ -2225,10 +2462,32 @@ AstrophysicalMetrics Astrophysics::calculate_metrics(
     const double raw_dv = (nfft > 1) ? std::abs(vel_kms[1] - vel_kms[0]) : 1.0;
     const double dv = (std::isfinite(raw_dv) && raw_dv > 0.0) ? std::max(1e-9, raw_dv) : 1.0;
     double hi_span_kms = 0.0;
+    double v_hi_min = 0.0;
+    double v_hi_max = 0.0;
     if (v_hi.size() >= 2) {
         auto mm_hi = std::minmax_element(v_hi.begin(), v_hi.end());
-        const double raw_span = *mm_hi.second - *mm_hi.first;
+        v_hi_min = *mm_hi.first;
+        v_hi_max = *mm_hi.second;
+        const double raw_span = v_hi_max - v_hi_min;
         hi_span_kms = std::isfinite(raw_span) ? std::max(dv, raw_span) : dv;
+    }
+
+    // Count clean off-line continuum anchor bins flanking the H I gap within +/- 1 gap width
+    int n_anchor_bins = 0;
+    if (v_hi.size() >= 2) {
+        const double anchor_lo = v_hi_min - hi_span_kms;
+        const double anchor_hi = v_hi_max + hi_span_kms;
+        for (int i = 0; i < nfft; ++i) {
+            if (passband_mask[i] && !hi_window[i] && !is_flagged(i) &&
+                std::isfinite(vel_kms[i]) && std::isfinite(calibrated_k[i])) {
+                if (vel_kms[i] >= anchor_lo && vel_kms[i] <= anchor_hi) {
+                    ++n_anchor_bins;
+                }
+            }
+        }
+    }
+    if (n_anchor_bins < 1) {
+        n_anchor_bins = off_line_count;
     }
 
     // 3. Multi-Scale Matched-Filter SNR across physical H I widths {2, 4, 8, 15, 25} km/s
@@ -2238,15 +2497,21 @@ AstrophysicalMetrics Astrophysics::calculate_metrics(
     bool has_mf_eval = false;
 
     // Normalize single-bin thermal noise to reference velocity resolution dv_ref = 0.125 km/s
-    // (N_fft = 4096 @ 2.4 MSPS) so gap-interpolation uncertainty and amplitude floor are resolution-invariant.
-    const double dv_norm_factor = std::sqrt(std::min(1.0, dv / 0.125));
+    // (N_fft = 4096 @ 2.4 MSPS) across BOTH fine and coarse FFTs for exact resolution invariance.
+    const double dv_norm_factor = std::sqrt(dv / 0.125);
     const double sigma_th_norm_k = m.thermal_noise_std_k * dv_norm_factor;
     const double eff_noise_norm_k = std::max(sigma_th_norm_k, std::hypot(sigma_th_norm_k, m.baseline_sys_error_k));
 
+    // Physically grounded continuum anchor-interpolation variance across the H I gap (resolution-invariant)
+    const double sigma_bridge = m.thermal_noise_std_k *
+        std::sqrt(m.window_corr_factor / std::max(16.0, static_cast<double>(n_anchor_bins)));
+    const double sigma_bridge2 = sigma_bridge * sigma_bridge;
+
     if (v_hi.size() >= 3) {
         const size_t m_hi = v_hi.size();
-        const double sigma_th2_fcorr = m.thermal_noise_std_k * m.thermal_noise_std_k * m.window_corr_factor;
+        const double sigma_th2 = m.thermal_noise_std_k * m.thermal_noise_std_k;
         const double sigma_base2 = m.baseline_sys_error_k * m.baseline_sys_error_k;
+        const double ripple_excess = std::max(0.0, m.baseline_quality_ratio - 1.08);
 
         static constexpr double kTemplateWidths[] = {2.0, 4.0, 8.0, 15.0, 25.0};
         std::vector<double> valid_scales;
@@ -2276,10 +2541,24 @@ AstrophysicalMetrics Astrophysics::calculate_metrics(
                 g2_tab[static_cast<size_t>(d)] = g * g;
             }
 
+            // Exact finite-width bin-correlation factor F_corr(sigma_bins)
+            double f_corr_scale = 1.0;
+            const double inv_4sb2 = 1.0 / std::max(1e-9, 4.0 * sigma_bins * sigma_bins);
+            for (int lag = 1; lag <= 4; ++lag) {
+                const double rho = astro::window_autocorr_lag(config.window, lag, config.enable_welch_overlap);
+                if (rho > 0.0) {
+                    f_corr_scale += 2.0 * rho * std::exp(-static_cast<double>(lag * lag) * inv_4sb2);
+                }
+            }
+            const double sigma_th2_fcorr_scale = sigma_th2 * f_corr_scale;
+
+            // Combine continuum anchor-bridge variance, baseline systematic error, and mild ripple floor when Q > 1.08
             const double template_fwhm_kms = GAUSSIAN_SIGMA_TO_FWHM * s_kms;
             const double gap_coupling = std::clamp(template_fwhm_kms / std::max(10.0, 0.5 * hi_span_kms), 0.15, 1.5);
-            const double sigma_gap = 0.42 * eff_noise_norm_k * gap_coupling;
-            const double sigma_coherent2 = sigma_base2 + sigma_gap * sigma_gap;
+            const double sigma_ripple = (ripple_excess > 0.0)
+                ? (std::max(m.baseline_sys_error_k, 0.42 * eff_noise_norm_k * std::min(1.0, ripple_excess * 2.5)) * gap_coupling)
+                : 0.0;
+            const double sigma_coherent2 = sigma_base2 + sigma_bridge2 + sigma_ripple * sigma_ripple;
 
             auto eval_center = [&](int c, double& out_amp, double& out_snr) {
                 const int j_lo = std::max(0, c - radius);
@@ -2287,6 +2566,7 @@ AstrophysicalMetrics Astrophysics::calculate_metrics(
                 double sum_tg = 0.0;
                 double sum_g2 = 0.0;
                 for (int j = j_lo; j <= j_hi; ++j) {
+                    if (!hi_valid[static_cast<size_t>(j)]) continue;
                     const int d = std::abs(j - c);
                     sum_tg += t_hi[static_cast<size_t>(j)] * g_tab[static_cast<size_t>(d)];
                     sum_g2 += g2_tab[static_cast<size_t>(d)];
@@ -2297,7 +2577,7 @@ AstrophysicalMetrics Astrophysics::calculate_metrics(
                     return;
                 }
                 out_amp = sum_tg / sum_g2;
-                const double sigma_a_tot = std::sqrt(sigma_th2_fcorr / sum_g2 + sigma_coherent2);
+                const double sigma_a_tot = std::sqrt(sigma_th2_fcorr_scale / sum_g2 + sigma_coherent2);
                 out_snr = out_amp / std::max(1e-6, sigma_a_tot);
             };
 
@@ -2366,8 +2646,31 @@ AstrophysicalMetrics Astrophysics::calculate_metrics(
     m.integrated_flux_k_kms = integral_w;
     m.column_density_cm2 = HI_COLUMN_DENSITY_FACTOR * std::max(0.0, integral_w);
 
-    // 5. Line Profile Analysis (passing exact window F_corr)
-    m.gauss_fit = fit_line_profile_impl(vel_kms, calibrated_k, hi_window, config.line_method, m.window_corr_factor);
+    // 5. Line Profile Analysis (excluding flagged DC/RFI bins from fit residuals & passing exact F_corr/sigma_th)
+    std::vector<uint8_t> hi_fit_mask = hi_window;
+    if (has_flagged) {
+        int clean_fit_bins = 0;
+        for (int i = 0; i < nfft; ++i) {
+            if (hi_fit_mask[i] && is_flagged(i)) {
+                hi_fit_mask[i] = 0;
+            }
+            if (hi_fit_mask[i] && std::isfinite(vel_kms[i]) && std::isfinite(calibrated_k[i])) {
+                ++clean_fit_bins;
+            }
+        }
+        if (clean_fit_bins < 5) {
+            hi_fit_mask = hi_window;
+        }
+    }
+    FitContext fit_ctx;
+    fit_ctx.f_corr_hint = m.window_corr_factor;
+    fit_ctx.sigma_th_hint = m.thermal_noise_std_k;
+    fit_ctx.window = config.window;
+    fit_ctx.welch_overlap = config.enable_welch_overlap;
+    fit_ctx.has_window_info = true;
+    const double amp_floor = fit_ctx.amp_floor();
+
+    m.gauss_fit = fit_line_profile_impl(vel_kms, calibrated_k, hi_fit_mask, config.line_method, fit_ctx);
     m.fwhm_kms = m.gauss_fit.fwhm_kms;
     m.sigma_kms = m.gauss_fit.sigma_kms;
 
@@ -2387,6 +2690,23 @@ AstrophysicalMetrics Astrophysics::calculate_metrics(
                     (m.fwhm_kms >= std::max(1.0, 1.5 * dv)) &&
                     (hi_span_kms > 0.0 && m.fwhm_kms <= 0.95 * hi_span_kms);
 
+    // Non-detection gate consistency: never leak bogus fit curves or widths onto "No signal" spectra
+    if (!m.is_detected) {
+        m.gauss_fit.success = false;
+        m.gauss_fit.amplitude_k = 0.0;
+        m.gauss_fit.sigma_kms = 0.0;
+        m.gauss_fit.fwhm_kms = 0.0;
+        m.gauss_fit.fwhm_left_kms = 0.0;
+        m.gauss_fit.fwhm_right_kms = 0.0;
+        m.gauss_fit.fwhm_half_temp_k = 0.0;
+        m.gauss_fit.has_secondary = false;
+        m.gauss_fit.has_tertiary = false;
+        std::fill(m.gauss_fit.fitted_curve.begin(), m.gauss_fit.fitted_curve.end(), 0.0);
+        m.gauss_fit.component1_curve.clear();
+        m.gauss_fit.component2_curve.clear();
+        m.gauss_fit.component3_curve.clear();
+    }
+
     // 7. Integrated flux uncertainty, column density uncertainty, and integrated support SNR
     const double w_hi_kms = static_cast<double>(std::max(1, n_hi_bins)) * dv;
     const double err_hi_th = m.thermal_noise_std_k * dv * std::sqrt(static_cast<double>(std::max(1, n_hi_bins)) * m.window_corr_factor);
@@ -2394,17 +2714,26 @@ AstrophysicalMetrics Astrophysics::calculate_metrics(
     m.integrated_flux_err_k_kms = std::hypot(err_hi_th, err_hi_base);
     m.column_density_err_cm2 = HI_COLUMN_DENSITY_FACTOR * m.integrated_flux_err_k_kms;
 
-    const bool has_model_curve = m.gauss_fit.success && (m.gauss_fit.fitted_curve.size() == static_cast<size_t>(nfft));
+    const bool has_model_curve = m.is_detected && m.gauss_fit.success &&
+                                 (m.gauss_fit.fitted_curve.size() == static_cast<size_t>(nfft));
     double model_peak_hi = 0.0;
+    int model_peak_idx = peak_idx;
     if (has_model_curve) {
+        bool found_mod_pk = false;
         for (int i = 0; i < nfft; ++i) {
-            if (hi_window[i] && m.gauss_fit.fitted_curve[i] > model_peak_hi) {
+            if (hi_window[i] && std::isfinite(m.gauss_fit.fitted_curve[i]) &&
+                (!found_mod_pk || m.gauss_fit.fitted_curve[i] > model_peak_hi)) {
                 model_peak_hi = m.gauss_fit.fitted_curve[i];
+                model_peak_idx = i;
+                found_mod_pk = true;
             }
+        }
+        if (!found_mod_pk || model_peak_hi < 0.0) {
+            model_peak_hi = 0.0;
         }
     }
 
-    if (has_model_curve && model_peak_hi > 0.05) {
+    if (has_model_curve && model_peak_hi > amp_floor) {
         const double supp_thresh = 0.05 * model_peak_hi;
         double flux_supp = 0.0;
         int n_supp = 0;
@@ -2423,7 +2752,7 @@ AstrophysicalMetrics Astrophysics::calculate_metrics(
         const double err_supp = std::hypot(err_supp_th, err_supp_base);
         m.snr_integrated = (err_supp > 1e-9)
             ? std::max(0.0, flux_supp / err_supp)
-            : ((flux_supp > 0.05) ? m.snr_matched : 0.0);
+            : ((flux_supp > amp_floor) ? m.snr_matched : 0.0);
     } else {
         m.snr_integrated = (m.integrated_flux_err_k_kms > 1e-9)
             ? std::max(0.0, integral_w / m.integrated_flux_err_k_kms)
@@ -2431,94 +2760,148 @@ AstrophysicalMetrics Astrophysics::calculate_metrics(
     }
 
     // 8. Derived 21-cm physical & kinematic metrics computed from fitted/smoothed model T_model(v)
-    if (!m.is_detected && !m.gauss_fit.success) {
-        // Zero out profile widths and thermal upper bound on non-detection (no bogus 25 km/s fallback)
+    if (!m.is_detected) {
         m.fwhm_kms = 0.0;
         m.sigma_kms = 0.0;
         m.w50_kms = 0.0;
         m.w20_kms = 0.0;
         m.doppler_temp_max_k = 0.0;
         m.peak_optical_depth = 0.0;
+        m.optical_depth_saturated = false;
         m.equivalent_width_kms = 0.0;
         m.column_density_thick_cm2 = m.column_density_cm2;
     } else {
-        // Upper-bound thermal kinetic temperature: T_k,max = 21.855312 * FWHM^2
+        // Upper-bound thermal kinetic temperature: T_k,max = 21.859263 * FWHM^2
         m.doppler_temp_max_k = HI_THERMAL_TEMP_FACTOR_K * m.fwhm_kms * m.fwhm_kms;
 
         const double t_spin = std::max(10.0, config.spin_temp_k);
-        if (has_model_curve && model_peak_hi > 0.05) {
-            const double ratio_pk = std::min(0.999, model_peak_hi / t_spin);
-            m.peak_optical_depth = -std::log(1.0 - ratio_pk);
+        const double t_bg = std::clamp(config.background_temp_k, 0.0, 50.0);
+        const double t_eff = std::max(1.0, t_spin - t_bg);
 
-            double model_integral_kms = 0.0;
-            double tau_integral_kms = 0.0;
-            for (int i = 0; i < nfft; ++i) {
-                if (hi_window[i]) {
-                    const double tb = m.gauss_fit.fitted_curve[i];
-                    model_integral_kms += tb * dv;
-                    if (tb > 0.0) {
-                        const double ratio = std::min(0.999, tb / t_spin);
-                        tau_integral_kms += (-t_spin * std::log(1.0 - ratio)) * dv;
-                    } else {
-                        tau_integral_kms += tb * dv;
+        // Widen search envelope to encompass shifted/broad Galactic arms if effective_hi_mask exceeds outer_kms
+        const double outer_kms_eff = has_custom_hi_mask
+            ? std::max(outer_kms, std::max(std::abs(v_hi_min), std::abs(v_hi_max)) + 20.0)
+            : outer_kms;
+
+        int first_hi = -1, last_hi = -1;
+        int search_lo = -1, search_hi = -1;
+        for (int i = 0; i < nfft; ++i) {
+            if (hi_window[i]) {
+                if (first_hi < 0) first_hi = i;
+                last_hi = i;
+            }
+            if (hi_window[i] || std::abs(vel_kms[i]) <= outer_kms_eff) {
+                if (search_lo < 0) search_lo = i;
+                search_hi = i;
+            }
+        }
+        if (search_lo < 0 || search_hi <= search_lo) {
+            search_lo = std::max(0, first_hi);
+            search_hi = std::max(search_lo, last_hi);
+        }
+
+        if (has_model_curve && model_peak_hi > amp_floor) {
+            // Widened line support S: inside effective_hi_mask OR model > 0.005 * peak up to +/- outer_kms_eff
+            const double wing_thresh = 0.005 * model_peak_hi;
+            std::vector<uint8_t> support_s(nfft, 0);
+            if (config.line_method == LineAnalysisMethod::SpectralMoments) {
+                for (int i = 0; i < nfft; ++i) {
+                    if (hi_window[i]) support_s[i] = 1;
+                }
+                // Extend continuously outward from hi_window edges so distant smoothed noise cannot pollute S
+                if (first_hi > search_lo) {
+                    int li = first_hi - 1;
+                    while (li >= search_lo && std::isfinite(m.gauss_fit.fitted_curve[li]) &&
+                           m.gauss_fit.fitted_curve[li] > wing_thresh) {
+                        support_s[li] = 1;
+                        --li;
+                    }
+                }
+                if (last_hi >= 0 && last_hi < search_hi) {
+                    int ri = last_hi + 1;
+                    while (ri <= search_hi && std::isfinite(m.gauss_fit.fitted_curve[ri]) &&
+                           m.gauss_fit.fitted_curve[ri] > wing_thresh) {
+                        support_s[ri] = 1;
+                        ++ri;
+                    }
+                }
+            } else {
+                for (int i = search_lo; i <= search_hi; ++i) {
+                    if (hi_window[i] ||
+                        (std::isfinite(m.gauss_fit.fitted_curve[i]) &&
+                         m.gauss_fit.fitted_curve[i] > wing_thresh)) {
+                        support_s[i] = 1;
                     }
                 }
             }
-            m.equivalent_width_kms = std::max(0.0, model_integral_kms) / model_peak_hi;
-            m.column_density_thick_cm2 = std::max(
-                m.column_density_cm2,
-                HI_COLUMN_DENSITY_FACTOR * std::max(0.0, tau_integral_kms));
+
+            double peak_tb = model_peak_hi;
+            double model_integral_kms = 0.0;
+            double tau_integral_kms = 0.0;
+            for (int i = 0; i < nfft; ++i) {
+                if (!support_s[i] || !std::isfinite(m.gauss_fit.fitted_curve[i])) continue;
+                // Clamp negative Gauss-Hermite wing lobes to 0 so tau_model(v) stays strictly physical
+                const double tb = std::max(0.0, m.gauss_fit.fitted_curve[i]);
+                if (tb > peak_tb) peak_tb = tb;
+                if (tb > 0.0) {
+                    model_integral_kms += tb * dv;
+                    const double ratio = std::min(0.98, tb / t_eff);
+                    tau_integral_kms += (-t_spin * std::log(1.0 - ratio)) * dv;
+                }
+            }
+
+            m.optical_depth_saturated = (peak_tb >= 0.98 * t_eff);
+            const double ratio_pk = std::min(0.98, peak_tb / t_eff);
+            m.peak_optical_depth = -std::log(1.0 - ratio_pk);
+
+            m.equivalent_width_kms = (peak_tb > amp_floor)
+                ? (std::max(0.0, model_integral_kms) / peak_tb)
+                : 0.0;
+            const double c_tau = (model_integral_kms > 1e-12)
+                ? std::max(1.0, tau_integral_kms / model_integral_kms)
+                : 1.0;
+            m.column_density_thick_cm2 = m.column_density_cm2 * c_tau;
         } else {
             const double smooth_pk = std::max(0.0, m.peak_temp_smoothed_k);
-            if (smooth_pk > 0.05) {
-                const double ratio_pk = std::min(0.999, smooth_pk / t_spin);
+            if (smooth_pk > amp_floor) {
+                m.optical_depth_saturated = (smooth_pk >= 0.98 * t_eff);
+                const double ratio_pk = std::min(0.98, smooth_pk / t_eff);
                 m.peak_optical_depth = -std::log(1.0 - ratio_pk);
                 m.equivalent_width_kms = std::max(0.0, integral_w) / smooth_pk;
+            } else {
+                m.optical_depth_saturated = false;
             }
             m.column_density_thick_cm2 = m.column_density_cm2;
         }
 
-        // Full velocity widths W50 (50% peak) and W20 (20% peak) with widened wing search up to +/- local_baseline_outer_kms
+        // Full velocity widths W50 (50% peak) and W20 (20% peak) searching outward from the peak index
+        // so low-SNR isolated noise spikes near window edges never inflate W20.
         auto measure_profile_width = [&](double frac, double fallback_w) {
-            if (!has_model_curve || model_peak_hi <= 0.05) {
+            if (!has_model_curve || model_peak_hi <= amp_floor || first_hi < 0 || last_hi <= first_hi) {
                 return fallback_w;
             }
             const double thresh = frac * model_peak_hi;
 
-            int first_hi = -1, last_hi = -1;
-            int search_lo = -1, search_hi = -1;
-            for (int i = 0; i < nfft; ++i) {
-                if (hi_window[i]) {
-                    if (first_hi < 0) first_hi = i;
-                    last_hi = i;
-                }
-                if (hi_window[i] || std::abs(vel_kms[i]) <= outer_kms) {
-                    if (search_lo < 0) search_lo = i;
-                    search_hi = i;
-                }
-            }
-            if (first_hi < 0 || last_hi <= first_hi) return fallback_w;
-            if (search_lo < 0 || search_hi <= search_lo) {
-                search_lo = first_hi;
-                search_hi = last_hi;
-            }
+            int li = model_peak_idx;
+            int ri = model_peak_idx;
+            const bool multi_horn_parametric =
+                (config.line_method == LineAnalysisMethod::BusyFunction ||
+                 config.line_method == LineAnalysisMethod::DoubleGaussian ||
+                 config.line_method == LineAnalysisMethod::TripleGaussian);
 
-            int li = search_lo;
-            int ri = search_hi;
-            if (config.line_method == LineAnalysisMethod::SpectralMoments) {
-                // Non-parametric smoothed trace: find outermost flank inside hi_window,
-                // then extend continuously outward up to +/- outer_kms if wing exceeds hi_window
-                li = first_hi;
-                while (li < last_hi && m.gauss_fit.fitted_curve[li] < thresh) ++li;
-                while (li > search_lo && m.gauss_fit.fitted_curve[li - 1] >= thresh) --li;
-
-                ri = last_hi;
-                while (ri > first_hi && m.gauss_fit.fitted_curve[ri] < thresh) --ri;
-                while (ri < search_hi && m.gauss_fit.fitted_curve[ri + 1] >= thresh) ++ri;
-            } else {
-                // Parametric model decays smoothly to 0 outside line: search inward across full +/- outer_kms span
+            if (multi_horn_parametric) {
+                // Smooth noiseless multi-peak parametric models: inward search captures full outer width
+                // across deep central troughs (e.g. double-horned galaxies or separated arms).
+                li = search_lo;
                 while (li < search_hi && m.gauss_fit.fitted_curve[li] < thresh) ++li;
+                ri = search_hi;
                 while (ri > search_lo && m.gauss_fit.fitted_curve[ri] < thresh) --ri;
+            } else {
+                // Outward search from peak index: contiguous region above threshold containing the peak
+                li = std::clamp(model_peak_idx, search_lo, search_hi);
+                ri = li;
+                while (li > search_lo && m.gauss_fit.fitted_curve[li - 1] >= thresh) --li;
+                while (ri < search_hi && m.gauss_fit.fitted_curve[ri + 1] >= thresh) ++ri;
             }
             if (ri < li) return fallback_w;
 

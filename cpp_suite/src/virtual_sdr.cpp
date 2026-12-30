@@ -166,30 +166,41 @@ int VirtualSdrDevice::read_samples(uint8_t* buffer, int length, int* bytes_read)
     // Multi-frequency RF simulation with phase continuity (hoisted band selection + complex phasor recurrence)
     const double dt = 1.0 / static_cast<double>(fs);
     const double two_pi_dt = 2.0 * M_PI * dt;
-    const float noise_sigma = 14.0f;
-    const float dc_offset_i = 10.0f + 128.0f;
-    const float dc_offset_q = 128.0f;
+    const int ppm = ppm_.load();
+    const double fc_eff = static_cast<double>(fc) * (1.0 + static_cast<double>(ppm) * 1e-6);
+    const float gain_db = auto_gain_.load() ? SdrConstants::DEFAULT_GAIN_DB : gain_db_.load();
+    const float gain_delta_db = std::clamp(gain_db - SdrConstants::DEFAULT_GAIN_DB, -12.0f, 12.0f);
+    const float gain_scale = std::pow(10.0f, gain_delta_db / 40.0f); // gentle front-end scaling
+    const float noise_sigma = std::clamp(14.0f * gain_scale, 5.0f, 42.0f);
+    const float lna_snr_boost = bias_tee_.load() ? 1.10f : 1.0f; // +21% PSD (~+20% SNR) when 4.5V LNA active
+    const float dc_offset_i = 10.0f + 127.5f;
+    const float dc_offset_q = 127.5f;
 
-    if (std::abs(static_cast<double>(fc) - SdrConstants::HI_REST_FREQ_HZ) < span * 0.48) {
+    if (std::abs(fc_eff - SdrConstants::HI_REST_FREQ_HZ) < span * 0.48) {
         // Simulate Doppler-shifted (+7.4 km/s) narrowband thermal 21cm H I emission (~12 km/s FWHM)
         const double hi_line_freq_hz = SdrConstants::HI_REST_FREQ_HZ - 35000.0;
-        const double hi_offset = hi_line_freq_hz - static_cast<double>(fc);
+        const double hi_offset = hi_line_freq_hz - fc_eff;
         Phasor hi_osc, test_spur_osc;
         hi_osc.init(hi_phase_, two_pi_dt * hi_offset);
-        // Inject weak CW tone at -710 kHz (conjugate spur outside the HI rest window) for RFI/waterfall checks
-        test_spur_osc.init(ripple_phase_, two_pi_dt * 710000.0);
+        // Inject weak CW tone at -29.5% of Fs (guaranteed inside Nyquist and outside H I window at all sample rates)
+        test_spur_osc.init(ripple_phase_, two_pi_dt * (0.295 * span));
 
-        // Two cascaded 1-pole IIR filters shape white complex Gaussian excitation into a narrowband peak.
-        // Solve |H_1(w)|^4 = 0.5 at w = 2*pi*f_hwhm/Fs (~28.43 kHz HWHM for 12 km/s FWHM).
+        // Four cascaded 1-pole IIR filters shape white complex Gaussian excitation into a near-Gaussian peak
+        // (1/v^8 wings instead of heavy 1/v^4 Lorentzian tails).
+        // Solve |H_1(w)|^8 = 0.5 at w = 2*pi*f_hwhm/Fs (~28.43 kHz HWHM for 12 km/s FWHM).
         constexpr double kHiHwhmHz = 28427.79;
         const double w_hwhm = two_pi_dt * kHiHwhmHz;
-        const double k_bw = 2.0 * (1.0 - std::cos(w_hwhm)) / (std::sqrt(2.0) - 1.0);
+        const double denom = std::pow(2.0, 0.25) - 1.0;
+        const double k_bw = 2.0 * (1.0 - std::cos(w_hwhm)) / denom;
         const double alpha_exact = 0.5 * (-k_bw + std::sqrt(k_bw * k_bw + 4.0 * k_bw));
-        const float lp_alpha = static_cast<float>(std::clamp(alpha_exact, 0.02, 0.5));
+        const float lp_alpha = static_cast<float>(std::clamp(alpha_exact, 0.02, 0.75));
         const float lp_decay = 1.0f - lp_alpha;
-        const float hi_sigma = noise_sigma * 0.50f; // +25% excess PSD (~+25 K at T_sys = 100 K)
+        const float hi_sigma = noise_sigma * 0.50f * lna_snr_boost; // +25% excess PSD (~+25 K at T_sys = 100 K)
+        const float spur_amp = 3.5f * gain_scale;
         float lp1_i = hi_lp1_i_, lp1_q = hi_lp1_q_;
         float lp2_i = hi_lp2_i_, lp2_q = hi_lp2_q_;
+        float lp3_i = hi_lp3_i_, lp3_q = hi_lp3_q_;
+        float lp4_i = hi_lp4_i_, lp4_q = hi_lp4_q_;
 
         for (int n = 0; n < chunk_samples; ++n) {
             float ni, nq, h_ni, h_nq;
@@ -200,6 +211,10 @@ int VirtualSdrDevice::read_samples(uint8_t* buffer, int length, int* bytes_read)
             lp1_q = lp_decay * lp1_q + lp_alpha * h_nq;
             lp2_i = lp_decay * lp2_i + lp_alpha * lp1_i;
             lp2_q = lp_decay * lp2_q + lp_alpha * lp1_q;
+            lp3_i = lp_decay * lp3_i + lp_alpha * lp2_i;
+            lp3_q = lp_decay * lp3_q + lp_alpha * lp2_q;
+            lp4_i = lp_decay * lp4_i + lp_alpha * lp3_i;
+            lp4_q = lp_decay * lp4_q + lp_alpha * lp3_q;
 
             hi_osc.step();
             test_spur_osc.step();
@@ -208,10 +223,10 @@ int VirtualSdrDevice::read_samples(uint8_t* buffer, int length, int* bytes_read)
                 test_spur_osc.renorm();
             }
 
-            float sig_i = lp2_i * static_cast<float>(hi_osc.re) - lp2_q * static_cast<float>(hi_osc.im)
-                        + 3.5f * static_cast<float>(test_spur_osc.im);
-            float sig_q = lp2_i * static_cast<float>(hi_osc.im) + lp2_q * static_cast<float>(hi_osc.re)
-                        + 3.5f * static_cast<float>(test_spur_osc.re);
+            float sig_i = lp4_i * static_cast<float>(hi_osc.re) - lp4_q * static_cast<float>(hi_osc.im)
+                        + spur_amp * static_cast<float>(test_spur_osc.im);
+            float sig_q = lp4_i * static_cast<float>(hi_osc.im) + lp4_q * static_cast<float>(hi_osc.re)
+                        + spur_amp * static_cast<float>(test_spur_osc.re);
 
             buffer[2 * n]     = clamp_u8(ni + sig_i + dc_offset_i);
             buffer[2 * n + 1] = clamp_u8(nq + sig_q + dc_offset_q);
@@ -220,6 +235,8 @@ int VirtualSdrDevice::read_samples(uint8_t* buffer, int length, int* bytes_read)
         ripple_phase_ = test_spur_osc.final_phase();
         hi_lp1_i_ = lp1_i; hi_lp1_q_ = lp1_q;
         hi_lp2_i_ = lp2_i; hi_lp2_q_ = lp2_q;
+        hi_lp3_i_ = lp3_i; hi_lp3_q_ = lp3_q;
+        hi_lp4_i_ = lp4_i; hi_lp4_q_ = lp4_q;
     } else if (fc >= 80000000ULL && fc <= 115000000ULL) {
         static const double fm_stations[] = {
             88.5e6, 89.2e6, 92.6e6, 96.9e6, 98.6e6, 100.3e6, 103.7e6, 105.8e6

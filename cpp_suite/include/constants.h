@@ -100,40 +100,17 @@ constexpr double SPEED_OF_LIGHT_MS = SPEED_OF_LIGHT_KMS * 1e3;
 // where T_B is brightness temperature in K, dv is velocity in km/s
 constexpr double HI_COLUMN_DENSITY_FACTOR = 1.8224e18;
 
-// Doppler thermal kinetic temperature upper bound factor:
-// T_k,max = (m_H * (1000 m/km)^2) / (8 * k_B * ln(2)) * FWHM_kms^2 = 21.855312 * FWHM_kms^2 [K]
-constexpr double HI_THERMAL_TEMP_FACTOR_K = 21.855312;
+// Doppler thermal kinetic temperature upper bound factor (CODATA 2018 neutral 1H):
+// T_k,max = (m_H * (1000 m/km)^2) / (8 * k_B * ln(2)) * FWHM_kms^2 = 21.859263 * FWHM_kms^2 [K]
+constexpr double HI_THERMAL_TEMP_FACTOR_K = 21.859263;
 
 // Standard Galactic harmonic-mean H I 21-cm spin temperature T_s [K]
 constexpr double DEFAULT_HI_SPIN_TEMP_K = 150.0;
 
+// Cosmic Microwave Background continuum temperature T_CMB [K] (Fixsen 2009)
+constexpr double CMB_TEMP_K = 2.7255;
+
 // Gaussian FWHM constant: FWHM = 2 * sqrt(2 * ln(2)) * sigma
 constexpr double GAUSSIAN_SIGMA_TO_FWHM = 2.3548200450309493;
-
-// Observatory Slate Scientific UI Theme Palette (Hex RGBA & Floats)
-namespace theme {
-    // Primary deep workspace canvas: #0D1117
-    constexpr float BG_R = 0.051f, BG_G = 0.067f, BG_B = 0.090f, BG_A = 1.000f;
-    // Elevated card / child surface: #141A23
-    constexpr float FRAME_R = 0.078f, FRAME_G = 0.102f, FRAME_B = 0.137f, FRAME_A = 1.000f;
-    // Surface border: #2B3749
-    constexpr float BORDER_R = 0.169f, BORDER_G = 0.216f, BORDER_B = 0.286f, BORDER_A = 1.000f;
-    // Primary CTA Accent: #2F81F7
-    constexpr float ACCENT_R = 0.184f, ACCENT_G = 0.506f, ACCENT_B = 0.969f, ACCENT_A = 1.000f;
-    // Cyan Live/HI Spectrum Trace: #38BDF8
-    constexpr float CYAN_R = 0.220f, CYAN_G = 0.741f, CYAN_B = 0.973f, CYAN_A = 1.000f;
-    // Alert / Recording / Peak Marker: #EF4444
-    constexpr float RED_R = 0.937f, RED_G = 0.267f, RED_B = 0.267f, RED_A = 1.000f;
-    // Emerald / Live Active / Residuals: #10B981
-    constexpr float GREEN_R = 0.063f, GREEN_G = 0.725f, GREEN_B = 0.506f, GREEN_A = 1.000f;
-    // Amber Warning / Bias-Tee / HI Rest Marker: #F59E0B
-    constexpr float AMBER_R = 0.961f, AMBER_G = 0.620f, AMBER_B = 0.043f, AMBER_A = 1.000f;
-    // Orange Baseline Curve: #FB923C
-    constexpr float ORANGE_R = 0.984f, ORANGE_G = 0.573f, ORANGE_B = 0.235f, ORANGE_A = 1.000f;
-    // Pink Gaussian Fit Curve: #F472B6
-    constexpr float PINK_R = 0.957f, PINK_G = 0.447f, PINK_B = 0.714f, PINK_A = 1.000f;
-    // Muted text / Grid: #8B949E
-    constexpr float MUTED_R = 0.545f, MUTED_G = 0.580f, MUTED_B = 0.620f, MUTED_A = 1.000f;
-}
 
 } // namespace astro

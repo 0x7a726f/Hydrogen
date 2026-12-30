@@ -1,4 +1,5 @@
 #include "streaming_processor.h"
+#include "gpu_compute.h"
 #include "simd_dsp.h"
 #include "utf8_path.h"
 #include <fstream>
@@ -262,16 +263,72 @@ inline void accumulate_double_from_float(double* __restrict dst, const float* __
     }
 }
 
+inline void subtract_chunk_dc_cs16(int16_t* buf, size_t bytes_valid) {
+    if (!buf || bytes_valid < 16384) return;
+    const size_t num_cplx = bytes_valid / 4;
+    if (num_cplx == 0) return;
+
+    int64_t sum_i = 0;
+    int64_t sum_q = 0;
+    for (size_t s = 0; s < num_cplx; ++s) {
+        sum_i += static_cast<int64_t>(buf[2 * s]);
+        sum_q += static_cast<int64_t>(buf[2 * s + 1]);
+    }
+
+    const double mean_i = static_cast<double>(sum_i) / static_cast<double>(num_cplx);
+    const double mean_q = static_cast<double>(sum_q) / static_cast<double>(num_cplx);
+    if (std::abs(mean_i) < 1.0 && std::abs(mean_q) < 1.0) {
+        return;
+    }
+
+    const int32_t dc_i = static_cast<int32_t>(std::clamp(std::llround(mean_i), -32768LL, 32767LL));
+    const int32_t dc_q = static_cast<int32_t>(std::clamp(std::llround(mean_q), -32768LL, 32767LL));
+    if (dc_i == 0 && dc_q == 0) return;
+
+    // Do not erase a pure-DC diagnostic signal with zero AC variation
+    bool has_ac = false;
+    const size_t probe_step = std::max<size_t>(1, num_cplx / 64);
+    for (size_t s = 0; s < num_cplx; s += probe_step) {
+        if (std::abs(static_cast<int32_t>(buf[2 * s]) - dc_i) > 1 ||
+            std::abs(static_cast<int32_t>(buf[2 * s + 1]) - dc_q) > 1) {
+            has_ac = true;
+            break;
+        }
+    }
+    if (!has_ac) return;
+
+    size_t s = 0;
+#ifdef __AVX2__
+    const int16_t dc_i16 = static_cast<int16_t>(dc_i);
+    const int16_t dc_q16 = static_cast<int16_t>(dc_q);
+    const __m256i v_dc = _mm256_setr_epi16(
+        dc_i16, dc_q16, dc_i16, dc_q16, dc_i16, dc_q16, dc_i16, dc_q16,
+        dc_i16, dc_q16, dc_i16, dc_q16, dc_i16, dc_q16, dc_i16, dc_q16
+    );
+    for (; s + 8 <= num_cplx; s += 8) {
+        __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(buf + 2 * s));
+        v = _mm256_subs_epi16(v, v_dc);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(buf + 2 * s), v);
+    }
+#endif
+    for (; s < num_cplx; ++s) {
+        const int32_t vi = std::clamp(static_cast<int32_t>(buf[2 * s]) - dc_i, -32768, 32767);
+        const int32_t vq = std::clamp(static_cast<int32_t>(buf[2 * s + 1]) - dc_q, -32768, 32767);
+        buf[2 * s] = static_cast<int16_t>(vi);
+        buf[2 * s + 1] = static_cast<int16_t>(vq);
+    }
+}
+
 } // namespace
 
 std::vector<float> StreamingProcessor::generate_window(WindowType type, int size) {
     if (size <= 0) return {};
     if (size == 1) return {1.0f};
     std::vector<float> win(static_cast<size_t>(size));
-    double n_minus_1 = static_cast<double>(size - 1);
+    const double inv_n = 1.0 / static_cast<double>(size);
 
     for (int i = 0; i < size; ++i) {
-        double x = static_cast<double>(i) / n_minus_1;
+        const double x = static_cast<double>(i) * inv_n;
         switch (type) {
             case WindowType::Hann:
                 win[i] = static_cast<float>(0.5 * (1.0 - std::cos(2.0 * PI * x)));
@@ -376,13 +433,6 @@ StreamingResults StreamingProcessor::process(ProgressCallback progress_cb) {
     const int shift_first = nfft - half_nfft;
     std::vector<float> window = generate_window(config_.window, nfft);
 
-    // Pre-interleave window [w0, w0, w1, w1, ...] for AVX2 non-batched path
-    std::vector<float> window_interleaved(static_cast<size_t>(nfft) * 2);
-    for (int i = 0; i < nfft; ++i) {
-        window_interleaved[2 * i] = window[i];
-        window_interleaved[2 * i + 1] = window[i];
-    }
-
     // Prepare frequency axes
     res.freq_hz.resize(nfft);
     res.freq_mhz.resize(nfft);
@@ -398,7 +448,39 @@ StreamingResults StreamingProcessor::process(ProgressCallback progress_cb) {
         res.averaged_power.assign(nfft, 0.0);
         res.waterfall_rows = 0;
         res.waterfall_cols = nfft;
+        res.compute_backend = std::string("CPU ") + SimdDsp::get_simd_level_name();
+        res.compute_device = "CPU";
+        res.used_gpu = false;
         return res;
+    }
+
+    // Resolve GPU compute backend: singleton for Auto, isolated instance for explicit preference
+    std::unique_ptr<GpuComputeEngine> owned_gpu_engine;
+    GpuComputeEngine* gpu_engine = nullptr;
+    if (config_.gpu_backend == GpuBackendPreference::Auto) {
+        gpu_engine = &GpuComputeEngine::instance();
+        gpu_engine->ensure_initialized(GpuBackendPreference::Auto);
+    } else {
+        owned_gpu_engine = GpuComputeEngine::create_for_preference(config_.gpu_backend);
+        gpu_engine = owned_gpu_engine.get();
+    }
+
+    bool use_gpu = false;
+    if (gpu_engine && gpu_engine->has_verified_gpu() && GpuComputeEngine::supports_fft_size(nfft)) {
+        if (gpu_engine->prepare_fft(nfft, window.data())) {
+            use_gpu = true;
+        }
+    }
+
+    if (use_gpu) {
+        const GpuDeviceInfo ginfo = gpu_engine->get_device_info();
+        res.compute_backend = ginfo.backend_name;
+        res.compute_device = ginfo.device_name;
+        res.used_gpu = true;
+    } else {
+        res.compute_backend = std::string("CPU ") + SimdDsp::get_simd_level_name();
+        res.compute_device = "CPU";
+        res.used_gpu = false;
     }
 
     // 50% Welch overlap recovers ~2x effective integration time for Hann/Blackman/BH windows
@@ -436,7 +518,7 @@ StreamingResults StreamingProcessor::process(ProgressCallback progress_cb) {
     std::vector<double> waterfall_timestamps;
     waterfall_timestamps.reserve(est_wf_rows);
 
-    // Worker pool configuration
+    // Worker pool configuration (lazily allocated/spawned ONLY when GPU is unavailable or falls back)
     unsigned int num_threads = std::thread::hardware_concurrency();
     if (num_threads == 0) num_threads = 4;
     num_threads = std::min(num_threads, 8u);
@@ -445,41 +527,31 @@ StreamingResults StreamingProcessor::process(ProgressCallback progress_cb) {
 #ifdef __AVX2__
         (SimdDsp::detect_cpu_simd() == SimdDsp::CpuSimdLevel::AVX2) && is_power_of_two(nfft) && nfft >= 16;
     StockhamTwiddles twiddles;
-    if (can_use_avx2_fft) {
-        twiddles.init(nfft);
-    }
+    std::vector<AlignedBuffer32> worker_soa;
 #else
         false;
     (void)can_use_avx2_fft;
 #endif
 
-    std::vector<KissFftPtr> fft_configs(num_threads);
-    for (unsigned int t = 0; t < num_threads; ++t) {
-        fft_configs[t].reset(kiss_fft_alloc(nfft, 0, nullptr, nullptr));
-        if (!fft_configs[t]) {
-            throw std::runtime_error("Failed to allocate KissFFT configuration for thread " + std::to_string(t));
-        }
-    }
+    std::vector<float> window_interleaved;
+    std::vector<KissFftPtr> fft_configs;
+    std::vector<std::vector<kiss_fft_cpx>> thread_cx_in;
+    std::vector<std::vector<kiss_fft_cpx>> thread_cx_out;
+    std::vector<std::vector<double>> worker_power_sum;
+    std::vector<float> thread_power_blocks;
+    bool cpu_workers_ready = false;
 
-    // Per-thread workspaces (allocated once)
-    std::vector<std::vector<kiss_fft_cpx>> thread_cx_in(num_threads, std::vector<kiss_fft_cpx>(nfft));
-    std::vector<std::vector<kiss_fft_cpx>> thread_cx_out(num_threads, std::vector<kiss_fft_cpx>(nfft));
-    std::vector<std::vector<double>> worker_power_sum(num_threads, std::vector<double>(nfft, 0.0));
-#ifdef __AVX2__
-    std::vector<AlignedBuffer32> worker_soa(num_threads);
-    if (can_use_avx2_fft) {
-        // Need 4 arrays of size nfft * 8 floats: a_re, a_im, b_re, b_im
-        for (unsigned int t = 0; t < num_threads; ++t) {
-            worker_soa[t].resize_floats(static_cast<size_t>(nfft) * 8 * 4);
-        }
-    }
-#endif
+    // GPU accumulators (lightweight)
+    std::vector<double> gpu_total_accum(static_cast<size_t>(nfft), 0.0);
+    std::vector<double> gpu_chunk_total;
+    std::vector<double> gpu_wf_segments;
 
-    // Pre-allocate all dynamic buffers before opening OS file handles or spawning threads
+    // Pre-allocate double-buffered I/O slots before opening OS file handles or spawning reader thread
     struct ReadSlot {
         std::vector<int16_t> buf;
         int blocks = 0;
         uint64_t bytes_consumed = 0;
+        size_t bytes_valid = 0;
         bool ready = false;
         bool eof = false;
     };
@@ -487,7 +559,6 @@ StreamingResults StreamingProcessor::process(ProgressCallback progress_cb) {
     slots[0].buf.resize(chunk_samples * 2);
     slots[1].buf.resize(chunk_samples * 2);
 
-    std::vector<float> thread_power_blocks(chunk_blocks * static_cast<size_t>(nfft));
     const int16_t* active_raw_buf = nullptr;
     int active_blocks = 0;
 
@@ -502,7 +573,6 @@ StreamingResults StreamingProcessor::process(ProgressCallback progress_cb) {
     unsigned int workers_active = 0;
     bool pool_stop = false;
     std::vector<std::thread> workers;
-    workers.reserve(num_threads);
 
     // Validate file opens before spawning background reader
 #ifdef _WIN32
@@ -576,6 +646,117 @@ StreamingResults StreamingProcessor::process(ProgressCallback progress_cb) {
         pool_mutex, pool_cv_work, pool_stop, workers
     };
 
+    // Lazy initializer for CPU FFT workspaces and worker thread pool
+    auto ensure_cpu_workers_ready = [&]() {
+        if (cpu_workers_ready) return;
+
+        window_interleaved.resize(static_cast<size_t>(nfft) * 2);
+        for (int i = 0; i < nfft; ++i) {
+            window_interleaved[2 * i] = window[i];
+            window_interleaved[2 * i + 1] = window[i];
+        }
+
+#ifdef __AVX2__
+        if (can_use_avx2_fft) {
+            twiddles.init(nfft);
+            worker_soa.resize(num_threads);
+            for (unsigned int t = 0; t < num_threads; ++t) {
+                worker_soa[t].resize_floats(static_cast<size_t>(nfft) * 8 * 4);
+            }
+        }
+#endif
+
+        fft_configs.resize(num_threads);
+        for (unsigned int t = 0; t < num_threads; ++t) {
+            fft_configs[t].reset(kiss_fft_alloc(nfft, 0, nullptr, nullptr));
+            if (!fft_configs[t]) {
+                throw std::runtime_error("Failed to allocate KissFFT configuration for thread " + std::to_string(t));
+            }
+        }
+
+        thread_cx_in.assign(num_threads, std::vector<kiss_fft_cpx>(nfft));
+        thread_cx_out.assign(num_threads, std::vector<kiss_fft_cpx>(nfft));
+        worker_power_sum.assign(num_threads, std::vector<double>(nfft, 0.0));
+        thread_power_blocks.resize(chunk_blocks * static_cast<size_t>(nfft));
+
+        workers.reserve(num_threads);
+        for (unsigned int t = 0; t < num_threads; ++t) {
+            workers.emplace_back([&, t]() {
+                uint64_t seen_gen = 0;
+                while (true) {
+                    int start_b = 0;
+                    int end_b = 0;
+                    {
+                        std::unique_lock<std::mutex> lock(pool_mutex);
+                        pool_cv_work.wait(lock, [&]() { return job_gen != seen_gen || pool_stop; });
+                        if (pool_stop) break;
+                        seen_gen = job_gen;
+                        int blocks_per_thread = (active_blocks + static_cast<int>(num_threads) - 1) / static_cast<int>(num_threads);
+                        start_b = static_cast<int>(t) * blocks_per_thread;
+                        end_b = std::min(active_blocks, start_b + blocks_per_thread);
+                    }
+
+                    if (start_b < end_b) {
+                        int b = start_b;
+                        double* p_sum = worker_power_sum[t].data();
+
+#ifdef __AVX2__
+                        if (can_use_avx2_fft) {
+                            __m256* a_re = reinterpret_cast<__m256*>(worker_soa[t].ptr);
+                            __m256* a_im = a_re + nfft;
+                            __m256* b_re = a_im + nfft;
+                            __m256* b_im = b_re + nfft;
+                            for (; b + 8 <= end_b; b += 8) {
+                                batch8_fft_power_avx2(
+                                    &active_raw_buf[static_cast<size_t>(b) * static_cast<size_t>(hop_stride_i16)],
+                                    nfft,
+                                    hop_stride_i16,
+                                    window.data(),
+                                    twiddles,
+                                    a_re, a_im, b_re, b_im,
+                                    &thread_power_blocks[static_cast<size_t>(b) * nfft],
+                                    p_sum
+                                );
+                            }
+                        }
+#endif
+
+                        kiss_fft_cfg cfg = fft_configs[t].get();
+                        kiss_fft_cpx* p_cx_in = thread_cx_in[t].data();
+                        kiss_fft_cpx* p_cx_out = thread_cx_out[t].data();
+                        float* p_cx_in_f = reinterpret_cast<float*>(p_cx_in);
+
+                        for (; b < end_b; ++b) {
+                            const int16_t* p_raw = &active_raw_buf[static_cast<size_t>(b) * static_cast<size_t>(hop_stride_i16)];
+                            SimdDsp::convert_cs16_window_float_fast(p_raw, window_interleaved.data(), p_cx_in_f, nfft);
+                            kiss_fft(cfg, p_cx_in, p_cx_out);
+
+                            float* p_out = &thread_power_blocks[static_cast<size_t>(b) * nfft];
+                            for (int k = 0; k < nfft; ++k) {
+                                float p = p_cx_out[k].r * p_cx_out[k].r + p_cx_out[k].i * p_cx_out[k].i;
+                                p_out[k] = p;
+                            }
+                            accumulate_double_from_float(p_sum, p_out, nfft);
+                        }
+                    }
+
+                    {
+                        std::lock_guard<std::mutex> lock(pool_mutex);
+                        if (--workers_active == 0) {
+                            pool_cv_done.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+
+        cpu_workers_ready = true;
+    };
+
+    if (!use_gpu) {
+        ensure_cpu_workers_ready();
+    }
+
     reader_thread = std::thread([&]() {
         int w_idx = 0;
         uint64_t bytes_fed = 0;
@@ -599,6 +780,7 @@ StreamingResults StreamingProcessor::process(ProgressCallback progress_cb) {
                     std::lock_guard<std::mutex> lock(io_mutex_);
                     s.blocks = 0;
                     s.bytes_consumed = 0;
+                    s.bytes_valid = 0;
                     s.eof = true;
                     s.ready = true;
                 }
@@ -646,6 +828,7 @@ StreamingResults StreamingProcessor::process(ProgressCallback progress_cb) {
                     std::lock_guard<std::mutex> lock(io_mutex_);
                     s.blocks = 0;
                     s.bytes_consumed = 0;
+                    s.bytes_valid = 0;
                     s.eof = true;
                     s.ready = true;
                 }
@@ -658,8 +841,10 @@ StreamingResults StreamingProcessor::process(ProgressCallback progress_cb) {
             size_t total_avail = carry_sz + got;
 
             int blocks = 0;
+            size_t valid_bytes = 0;
             if (total_avail >= block_bytes) {
                 blocks = static_cast<int>((total_avail - block_bytes) / hop_bytes + 1);
+                valid_bytes = static_cast<size_t>(blocks - 1) * hop_bytes + block_bytes;
                 size_t step_bytes = static_cast<size_t>(blocks) * hop_bytes;
                 size_t rem_bytes = total_avail - step_bytes;
                 if (rem_bytes > 0) {
@@ -678,6 +863,7 @@ StreamingResults StreamingProcessor::process(ProgressCallback progress_cb) {
                 std::lock_guard<std::mutex> lock(io_mutex_);
                 s.blocks = blocks;
                 s.bytes_consumed = slot_new_bytes;
+                s.bytes_valid = valid_bytes;
                 s.eof = (blocks == 0);
                 s.ready = true;
             }
@@ -687,76 +873,6 @@ StreamingResults StreamingProcessor::process(ProgressCallback progress_cb) {
             w_idx ^= 1;
         }
     });
-
-    for (unsigned int t = 0; t < num_threads; ++t) {
-        workers.emplace_back([&, t]() {
-            uint64_t seen_gen = 0;
-            while (true) {
-                int start_b = 0;
-                int end_b = 0;
-                {
-                    std::unique_lock<std::mutex> lock(pool_mutex);
-                    pool_cv_work.wait(lock, [&]() { return job_gen != seen_gen || pool_stop; });
-                    if (pool_stop) break;
-                    seen_gen = job_gen;
-                    int blocks_per_thread = (active_blocks + static_cast<int>(num_threads) - 1) / static_cast<int>(num_threads);
-                    start_b = static_cast<int>(t) * blocks_per_thread;
-                    end_b = std::min(active_blocks, start_b + blocks_per_thread);
-                }
-
-                if (start_b < end_b) {
-                    int b = start_b;
-                    double* p_sum = worker_power_sum[t].data();
-
-#ifdef __AVX2__
-                    if (can_use_avx2_fft) {
-                        __m256* a_re = reinterpret_cast<__m256*>(worker_soa[t].ptr);
-                        __m256* a_im = a_re + nfft;
-                        __m256* b_re = a_im + nfft;
-                        __m256* b_im = b_re + nfft;
-                        for (; b + 8 <= end_b; b += 8) {
-                            batch8_fft_power_avx2(
-                                &active_raw_buf[static_cast<size_t>(b) * static_cast<size_t>(hop_stride_i16)],
-                                nfft,
-                                hop_stride_i16,
-                                window.data(),
-                                twiddles,
-                                a_re, a_im, b_re, b_im,
-                                &thread_power_blocks[static_cast<size_t>(b) * nfft],
-                                p_sum
-                            );
-                        }
-                    }
-#endif
-
-                    kiss_fft_cfg cfg = fft_configs[t].get();
-                    kiss_fft_cpx* p_cx_in = thread_cx_in[t].data();
-                    kiss_fft_cpx* p_cx_out = thread_cx_out[t].data();
-                    float* p_cx_in_f = reinterpret_cast<float*>(p_cx_in);
-
-                    for (; b < end_b; ++b) {
-                        const int16_t* p_raw = &active_raw_buf[static_cast<size_t>(b) * static_cast<size_t>(hop_stride_i16)];
-                        SimdDsp::convert_cs16_window_float_fast(p_raw, window_interleaved.data(), p_cx_in_f, nfft);
-                        kiss_fft(cfg, p_cx_in, p_cx_out);
-
-                        float* p_out = &thread_power_blocks[static_cast<size_t>(b) * nfft];
-                        for (int k = 0; k < nfft; ++k) {
-                            float p = p_cx_out[k].r * p_cx_out[k].r + p_cx_out[k].i * p_cx_out[k].i;
-                            p_out[k] = p;
-                        }
-                        accumulate_double_from_float(p_sum, p_out, nfft);
-                    }
-                }
-
-                {
-                    std::lock_guard<std::mutex> lock(pool_mutex);
-                    if (--workers_active == 0) {
-                        pool_cv_done.notify_one();
-                    }
-                }
-            }
-        });
-    }
 
     auto append_shifted_waterfall_row = [&](int row_blocks, double timestamp_s) {
         size_t old_sz = flat_waterfall.size();
@@ -782,6 +898,7 @@ StreamingResults StreamingProcessor::process(ProgressCallback progress_cb) {
     while (!is_cancelled()) {
         int blocks = 0;
         uint64_t slot_bytes = 0;
+        size_t slot_bytes_valid = 0;
         bool slot_eof = false;
         {
             std::unique_lock<std::mutex> lock(io_mutex_);
@@ -792,6 +909,7 @@ StreamingResults StreamingProcessor::process(ProgressCallback progress_cb) {
             if (!slots[r_idx].ready) continue;
             blocks = slots[r_idx].blocks;
             slot_bytes = slots[r_idx].bytes_consumed;
+            slot_bytes_valid = slots[r_idx].bytes_valid;
             slot_eof = slots[r_idx].eof;
         }
 
@@ -806,38 +924,107 @@ StreamingResults StreamingProcessor::process(ProgressCallback progress_cb) {
 
         bytes_read_so_far += slot_bytes;
 
-        // Dispatch persistent workers on current buffer
-        {
-            std::unique_lock<std::mutex> lock(pool_mutex);
-            active_raw_buf = slots[r_idx].buf.data();
-            active_blocks = blocks;
-            workers_active = num_threads;
-            ++job_gen;
-            pool_cv_work.notify_all();
-            pool_cv_done.wait(lock, [&]() { return workers_active == 0; });
+        // Chunk-level integer DC mean subtraction applied BEFORE GPU or CPU dispatch
+        // so both paths process the exact same DC-centered CS16 buffer (<0.5 LSB residual DC).
+        if (std::isfinite(config_.dc_clear_hz) && config_.dc_clear_hz > 0.0) {
+            subtract_chunk_dc_cs16(slots[r_idx].buf.data(), slot_bytes_valid);
         }
 
-        // Release slot back to background reader immediately
-        {
-            std::lock_guard<std::mutex> lock(io_mutex_);
-            slots[r_idx].ready = false;
+        bool processed_on_gpu = false;
+        if (use_gpu && gpu_engine) {
+            const size_t slot_samples = slot_bytes_valid / 4;
+            if (gpu_engine->process_cs16_batch(
+                    slots[r_idx].buf.data(),
+                    slot_samples,
+                    nfft,
+                    hop_samples,
+                    blocks,
+                    blocks_per_waterfall_row,
+                    current_row_blocks,
+                    gpu_chunk_total,
+                    gpu_wf_segments)) {
+                processed_on_gpu = true;
+
+                // Release slot back to background reader immediately
+                {
+                    std::lock_guard<std::mutex> lock(io_mutex_);
+                    slots[r_idx].ready = false;
+                }
+                io_cv_.notify_all();
+                r_idx ^= 1;
+
+                // Accumulate GPU chunk total power
+                for (int k = 0; k < nfft; ++k) {
+                    gpu_total_accum[static_cast<size_t>(k)] += gpu_chunk_total[static_cast<size_t>(k)];
+                }
+                total_blocks_accumulated += static_cast<uint64_t>(blocks);
+
+                // Merge GPU waterfall segments into rolling row accumulator
+                const int num_segs = (current_row_blocks + blocks - 1) / blocks_per_waterfall_row + 1;
+                int rem_blocks = blocks;
+                for (int s = 0; s < num_segs; ++s) {
+                    const int space_in_row = blocks_per_waterfall_row - current_row_blocks;
+                    const int seg_blocks = std::min(rem_blocks, space_in_row);
+                    const double* seg_src = gpu_wf_segments.data() + static_cast<size_t>(s) * static_cast<size_t>(nfft);
+                    for (int k = 0; k < nfft; ++k) {
+                        current_row_accum[static_cast<size_t>(k)] += seg_src[k];
+                    }
+                    current_row_blocks += seg_blocks;
+                    rem_blocks -= seg_blocks;
+
+                    if (current_row_blocks >= blocks_per_waterfall_row) {
+                        double ts = static_cast<double>(waterfall_timestamps.size() + 1)
+                                  * (static_cast<double>(blocks_per_waterfall_row) * static_cast<double>(hop_samples) / config_.sample_rate_hz);
+                        append_shifted_waterfall_row(current_row_blocks, ts);
+                        std::fill(current_row_accum.begin(), current_row_accum.end(), 0.0);
+                        current_row_blocks = 0;
+                    }
+                }
+            } else {
+                // Mid-stream GPU failure: seamlessly fall back to CPU for this and subsequent chunks
+                use_gpu = false;
+                res.used_gpu = false;
+                res.compute_backend = std::string("CPU ") + SimdDsp::get_simd_level_name() + " (Fallback)";
+                res.compute_device = "CPU";
+            }
         }
-        io_cv_.notify_all();
-        r_idx ^= 1;
 
-        // Accumulate waterfall rows in AVX2 (total power already accumulated per worker thread)
-        for (int b = 0; b < blocks; ++b) {
-            const float* p_blk = &thread_power_blocks[static_cast<size_t>(b) * nfft];
-            accumulate_double_from_float(current_row_accum.data(), p_blk, nfft);
-            total_blocks_accumulated++;
-            current_row_blocks++;
+        if (!processed_on_gpu) {
+            ensure_cpu_workers_ready();
 
-            if (current_row_blocks >= blocks_per_waterfall_row) {
-                double ts = static_cast<double>(waterfall_timestamps.size() + 1)
-                          * (static_cast<double>(blocks_per_waterfall_row) * static_cast<double>(hop_samples) / config_.sample_rate_hz);
-                append_shifted_waterfall_row(current_row_blocks, ts);
-                std::fill(current_row_accum.begin(), current_row_accum.end(), 0.0);
-                current_row_blocks = 0;
+            // Dispatch persistent CPU workers on current buffer
+            {
+                std::unique_lock<std::mutex> lock(pool_mutex);
+                active_raw_buf = slots[r_idx].buf.data();
+                active_blocks = blocks;
+                workers_active = num_threads;
+                ++job_gen;
+                pool_cv_work.notify_all();
+                pool_cv_done.wait(lock, [&]() { return workers_active == 0; });
+            }
+
+            // Release slot back to background reader immediately
+            {
+                std::lock_guard<std::mutex> lock(io_mutex_);
+                slots[r_idx].ready = false;
+            }
+            io_cv_.notify_all();
+            r_idx ^= 1;
+
+            // Accumulate waterfall rows in AVX2 (total power already accumulated per worker thread)
+            for (int b = 0; b < blocks; ++b) {
+                const float* p_blk = &thread_power_blocks[static_cast<size_t>(b) * nfft];
+                accumulate_double_from_float(current_row_accum.data(), p_blk, nfft);
+                total_blocks_accumulated++;
+                current_row_blocks++;
+
+                if (current_row_blocks >= blocks_per_waterfall_row) {
+                    double ts = static_cast<double>(waterfall_timestamps.size() + 1)
+                              * (static_cast<double>(blocks_per_waterfall_row) * static_cast<double>(hop_samples) / config_.sample_rate_hz);
+                    append_shifted_waterfall_row(current_row_blocks, ts);
+                    std::fill(current_row_accum.begin(), current_row_accum.end(), 0.0);
+                    current_row_blocks = 0;
+                }
             }
         }
 
@@ -887,12 +1074,14 @@ StreamingResults StreamingProcessor::process(ProgressCallback progress_cb) {
         throw std::runtime_error("No complete FFT blocks could be accumulated from the file.");
     }
 
-    // Reduce worker thread accumulators & perform single deferred FFT-shift
-    std::vector<double> unshifted_total(nfft, 0.0);
-    for (unsigned int t = 0; t < num_threads; ++t) {
-        const double* wt = worker_power_sum[t].data();
-        for (int k = 0; k < nfft; ++k) {
-            unshifted_total[k] += wt[k];
+    // Reduce GPU + any CPU worker thread accumulators & perform single deferred FFT-shift
+    std::vector<double> unshifted_total = gpu_total_accum;
+    if (cpu_workers_ready) {
+        for (unsigned int t = 0; t < num_threads; ++t) {
+            const double* wt = worker_power_sum[t].data();
+            for (int k = 0; k < nfft; ++k) {
+                unshifted_total[k] += wt[k];
+            }
         }
     }
 

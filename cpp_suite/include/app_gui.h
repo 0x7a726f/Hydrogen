@@ -20,12 +20,14 @@ public:
     ~AppGui();
 
     void set_owner_hwnd(HWND hwnd);
+    void set_dx11_info(const std::string& adapter_name, bool is_warp);
     void init_d3d_resources(ID3D11Device* device);
     void release_d3d_resources();
 
     void render_frame(ID3D11DeviceContext* context, float display_w, float display_h);
 
     AppState& get_state() { return state_; }
+    bool is_recording_active() const { return writer_.is_recording(); }
 
 private:
     void setup_observatory_theme();
@@ -48,6 +50,9 @@ private:
     astro::UiAnalyzePanel analyze_panel_;
 
     ID3D11Device* d3d_device_ = nullptr;
+    std::string dx11_adapter_name_ = "DirectX 11";
+    bool dx11_is_warp_ = false;
+    AppSection last_rendered_section_ = AppSection::Record;
 
     // Throttled status bar telemetry
     std::string cached_simd_name_;

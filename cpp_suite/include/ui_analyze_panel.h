@@ -1,5 +1,12 @@
 #pragma once
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -18,13 +25,14 @@
 #include "config.h"
 #include "constants.h"
 #include "dc_excision.h"
+#include "gpu_waterfall_d3d11.h"
 #include "sidecar_reader.h"
 #include "streaming_processor.h"
 #include "ui_observatory.h"
 
 namespace astro {
 
-// Stage-A streaming FFT cache key (disk read + AVX2 Welch FFT accumulation)
+// Stage-A streaming FFT cache key (disk read + GPU/AVX2 Welch FFT accumulation)
 struct StreamCacheKey {
     std::string filepath;
     uint64_t file_size_bytes = 0;
@@ -33,6 +41,7 @@ struct StreamCacheKey {
     float duration_s = 0.0f;
     WindowType window = WindowType::Blackman;
     bool enable_welch_overlap = true;
+    GpuBackendPreference gpu_backend = GpuBackendPreference::Auto;
 
     bool operator==(const StreamCacheKey& o) const {
         return filepath == o.filepath &&
@@ -41,17 +50,24 @@ struct StreamCacheKey {
                fft_size_idx == o.fft_size_idx &&
                std::abs(duration_s - o.duration_s) < 1e-3f &&
                window == o.window &&
-               enable_welch_overlap == o.enable_welch_overlap;
+               enable_welch_overlap == o.enable_welch_overlap &&
+               gpu_backend == o.gpu_backend;
     }
     bool operator!=(const StreamCacheKey& o) const { return !(*this == o); }
 };
 
-// Immutable Stage-A cached FFT & pre-normalized waterfall data shared across live Stage-B re-fits
+// Immutable Stage-A cached FFT, pre-normalized waterfall, and optional reference spectrum shared across live Stage-B re-fits
 struct CachedStreamData {
     uint64_t stream_id = 0;
     StreamCacheKey key;
     StreamingResults stream;
     double base_center_freq_hz = 1420.5e6;
+
+    // Optional resolved background calibration reference (.bgcal.json or sibling OFF .cs16)
+    bool has_ref_data = false;
+    bool ref_is_normalized_gain = false;
+    std::string ref_source_label;
+    std::vector<double> ref_power_or_gain;
 
     // Pre-normalized 8-bit waterfall (downsampled <= 2048x1024) + percentile bounds
     int wf_tex_w = 0;
@@ -67,7 +83,8 @@ struct StageBParamsSig {
     double center_freq_mhz = 1420.5;
     float dc_clear_khz = 5.0f;
     float rfi_threshold_mad = 4.5f;
-    int baseline_idx = 0;
+    int baseline_idx = 0;           // 0: Auto (Adaptive)
+    bool auto_use_reference = true;
     float hi_protection_half_width_khz = 190.0f;
     float filter_smoothing_sigma_khz = 35.0f;
     float passband_edge_pct = 8.0f;
@@ -86,6 +103,7 @@ struct StageBParamsSig {
                std::abs(dc_clear_khz - o.dc_clear_khz) < 1e-3f &&
                std::abs(rfi_threshold_mad - o.rfi_threshold_mad) < 1e-3f &&
                baseline_idx == o.baseline_idx &&
+               auto_use_reference == o.auto_use_reference &&
                std::abs(hi_protection_half_width_khz - o.hi_protection_half_width_khz) < 1e-3f &&
                std::abs(filter_smoothing_sigma_khz - o.filter_smoothing_sigma_khz) < 1e-3f &&
                std::abs(passband_edge_pct - o.passband_edge_pct) < 1e-3f &&
@@ -120,12 +138,22 @@ struct AnalysisSnapshot {
     std::vector<double> calibrated_db;
     std::vector<double> vel_kms;
 
-    // Effective skirt mask & baseline diagnostics
+    // Effective skirt & data-driven H I mask + Auto / Reference diagnostics
     std::vector<uint8_t> effective_passband_mask;
+    std::vector<uint8_t> effective_hi_mask;
     int effective_edge_left_bins = 0;
     int effective_edge_right_bins = 0;
     int dc_cleared_bins = 0;
     int rfi_mitigated_bins = 0;
+    BaselineMethod resolved_method = BaselineMethod::Auto;
+    std::string auto_summary;
+    bool auto_hi_detected = false;
+    double detected_hi_vel_min_kms = 0.0;
+    double detected_hi_vel_max_kms = 0.0;
+    bool used_reference_cal = false;
+    bool reference_rejected = false;
+    std::string reference_status;
+    double cv_gap_rmse_db = 0.0;
     double base_off_line_rms_db = 0.0;
     double base_thermal_rms_db = 0.0;
     double base_quality_ratio = 1.0;
@@ -165,6 +193,7 @@ private:
         const AstroConfig& run_cfg);
 
     void on_file_selected(const std::string& path);
+    void select_file_with_smart_autorun(const std::string& path);
     void start_analysis();
     void cancel_analysis();
     void start_export(const std::shared_ptr<const AnalysisSnapshot>& snap);
@@ -173,6 +202,7 @@ private:
                              const StageBParamsSig& sig);
     void refit_worker_loop();
     void reset_advanced_defaults();
+    int count_modified_expert_settings() const;
 
     AstroConfig build_run_config() const;
     StreamCacheKey current_stream_key() const;
@@ -217,14 +247,21 @@ private:
                             const ImVec4& badge_col = ui_obs::palette::TextMuted);
     void end_sidebar_card();
 
+    void release_cpu_waterfall_texture();
     void update_waterfall_texture(ID3D11DeviceContext* ctx, const std::shared_ptr<const AnalysisSnapshot>& snap);
 
     AppState& app_state_;
     ui_obs::UiFonts fonts_;
     HWND owner_hwnd_ = nullptr;
 
-    // Direct3D 11 Resources
+    // Direct3D 11 Resources (GPU Compute Colormap primary + CPU Map fallback)
     ID3D11Device* d3d_device_ = nullptr;
+    GpuWaterfallRendererD3D11 gpu_wf_;
+    uint64_t gpu_wf_stream_id_ = 0;
+    int gpu_wf_tex_w_ = 0;
+    int gpu_wf_tex_h_ = 0;
+    int gpu_wf_colormap_idx_ = -1;
+
     ID3D11Texture2D* waterfall_texture_ = nullptr;
     ID3D11ShaderResourceView* waterfall_srv_ = nullptr;
     int tex_width_ = 0;
@@ -245,8 +282,10 @@ private:
     double ui_center_freq_mhz_ = 1420.5;
     double ui_sample_rate_msps_ = 2.4;
     int ui_fft_size_idx_ = 2;       // 8192
-    int ui_baseline_idx_ = 0;       // RippleFilter
+    int ui_baseline_idx_ = 0;       // 0: Auto (Adaptive)
+    bool ui_auto_use_reference_ = true;
     int ui_line_method_idx_ = 0;    // GaussianLS
+    int ui_gpu_backend_idx_ = 0;    // 0: Auto, 1: CUDA, 2: DirectX 11, 3: OpenCL, 4: CPU Only
     float ui_tsys_k_ = 100.0f;
     float ui_spin_temp_k_ = static_cast<float>(DEFAULT_HI_SPIN_TEMP_K);
     float ui_duration_s_ = 0.0f;
@@ -261,8 +300,9 @@ private:
     int ui_poly_deg_ = 12;
     int ui_sw_order_ = 4;
     float ui_line_free_vel_kms_ = 40.0f;
-    int ui_colormap_idx_ = 0;       // Viridis
+    int ui_colormap_idx_ = 1;       // Unified 5-palette: 0:Classic, 1:Viridis, 2:Turbo, 3:Inferno, 4:Magma
     bool ui_live_refit_enabled_ = true;
+    bool ui_expert_open_ = false;
     bool ui_collapse_fit_card_ = false;
     bool ui_link_dashboard_x_ = true;
     int pending_tab_select_ = -1;
@@ -271,6 +311,7 @@ private:
     std::atomic<bool> is_analyzing_{false};
     std::atomic<bool> cancel_requested_{false};
     std::atomic<bool> is_exporting_{false};
+    std::atomic<int> analysis_stage_{0}; // 0: Spectrum, 1: Waterfall, 2: Calibration & Fit
     std::atomic<double> progress_pct_{0.0};
     std::atomic<double> progress_speed_{0.0};
     std::atomic<double> progress_eta_{0.0};

@@ -1035,8 +1035,8 @@ bool PlotRenderer::render_raw_and_baseline(
     const double hi_half_mhz = config.hi_protection_half_width_khz / 1e3;
 
     for (size_t i = 0; i < n; ++i) {
-        const double rp = std::isfinite(raw_power[i]) ? std::max(raw_power[i], 1e-12) : 1e-12;
-        const double bp = std::isfinite(baseline_power[i]) ? std::max(baseline_power[i], 1e-12) : 1e-12;
+        const double rp = std::isfinite(raw_power[i]) ? std::max(raw_power[i], 1e-30) : 1e-30;
+        const double bp = std::isfinite(baseline_power[i]) ? std::max(baseline_power[i], 1e-30) : 1e-30;
         raw_db[i] = 10.0 * std::log10(rp);
         base_db[i] = 10.0 * std::log10(bp);
         flat_db[i] = raw_db[i] - base_db[i];
@@ -1481,17 +1481,17 @@ bool PlotRenderer::render_waterfall_plot(
 
     // Compute relative dB: 10 * log10(waterfall / baseline)
     std::vector<float> sub_matrix(static_cast<size_t>(rows) * static_cast<size_t>(sub_cols));
-    std::vector<float> inv_base(static_cast<size_t>(sub_cols));
+    std::vector<double> inv_base(static_cast<size_t>(sub_cols));
     for (int sc = 0; sc < sub_cols; ++sc) {
         const double bp = baseline_power[static_cast<size_t>(c_start + sc)];
-        inv_base[static_cast<size_t>(sc)] = 1.0f / static_cast<float>(std::isfinite(bp) ? std::max(1e-12, bp) : 1e-12);
+        inv_base[static_cast<size_t>(sc)] = 1.0 / (std::isfinite(bp) ? std::max(1e-30, bp) : 1e-30);
     }
     for (int r = 0; r < rows; ++r) {
         const float* wf_row = &waterfall_data[static_cast<size_t>(r) * static_cast<size_t>(cols) + static_cast<size_t>(c_start)];
         float* dst_row = &sub_matrix[static_cast<size_t>(r) * static_cast<size_t>(sub_cols)];
         for (int sc = 0; sc < sub_cols; ++sc) {
-            const float val = std::isfinite(wf_row[sc]) ? wf_row[sc] : 0.0f;
-            dst_row[sc] = 10.0f * std::log10(std::max(1e-6f, val * inv_base[static_cast<size_t>(sc)]));
+            const double val = std::isfinite(wf_row[sc]) ? static_cast<double>(wf_row[sc]) : 0.0;
+            dst_row[sc] = static_cast<float>(10.0 * std::log10(std::max(1e-6, val * inv_base[static_cast<size_t>(sc)])));
         }
     }
 
@@ -1663,8 +1663,8 @@ bool PlotRenderer::render_master_dashboard(
             double p_min = 1e9, p_max = -1e9;
             std::vector<double> r_db(n), b_db(n);
             for (size_t i = 0; i < n; ++i) {
-                const double rp = std::isfinite(raw_power[i]) ? std::max(raw_power[i], 1e-12) : 1e-12;
-                const double bp = std::isfinite(baseline_power[i]) ? std::max(baseline_power[i], 1e-12) : 1e-12;
+                const double rp = std::isfinite(raw_power[i]) ? std::max(raw_power[i], 1e-30) : 1e-30;
+                const double bp = std::isfinite(baseline_power[i]) ? std::max(baseline_power[i], 1e-30) : 1e-30;
                 r_db[i] = 10.0 * std::log10(rp);
                 b_db[i] = 10.0 * std::log10(bp);
                 if (i >= skirt_bins && i + skirt_bins < n) {
@@ -1936,17 +1936,17 @@ bool PlotRenderer::render_master_dashboard(
             const int sub_cols = std::max(1, c_end - c_start + 1);
 
             std::vector<float> wf_sub(static_cast<size_t>(wf_rows) * static_cast<size_t>(sub_cols));
-            std::vector<float> inv_base(static_cast<size_t>(sub_cols));
+            std::vector<double> inv_base(static_cast<size_t>(sub_cols));
             for (int sc = 0; sc < sub_cols; ++sc) {
                 const double bp = baseline_power[static_cast<size_t>(c_start + sc)];
-                inv_base[static_cast<size_t>(sc)] = 1.0f / static_cast<float>(std::isfinite(bp) ? std::max(1e-12, bp) : 1e-12);
+                inv_base[static_cast<size_t>(sc)] = 1.0 / (std::isfinite(bp) ? std::max(1e-30, bp) : 1e-30);
             }
             for (int r = 0; r < wf_rows; ++r) {
                 const float* wf_row = &waterfall_data[static_cast<size_t>(r) * static_cast<size_t>(wf_cols) + static_cast<size_t>(c_start)];
                 float* dst_row = &wf_sub[static_cast<size_t>(r) * static_cast<size_t>(sub_cols)];
                 for (int sc = 0; sc < sub_cols; ++sc) {
-                    const float v = std::isfinite(wf_row[sc]) ? wf_row[sc] : 0.0f;
-                    dst_row[sc] = 10.0f * std::log10(std::max(1e-6f, v * inv_base[static_cast<size_t>(sc)]));
+                    const double v = std::isfinite(wf_row[sc]) ? static_cast<double>(wf_row[sc]) : 0.0;
+                    dst_row[sc] = static_cast<float>(10.0 * std::log10(std::max(1e-6, v * inv_base[static_cast<size_t>(sc)])));
                 }
             }
             std::vector<float> scratch_vals = wf_sub;

@@ -19,7 +19,7 @@ static constexpr float kEmptyDbSentinel = -1.0e9f;
 Waterfall::Waterfall(int width, int height)
     : width_(std::max(1, width)), height_(std::max(1, height)) {
     const size_t total = static_cast<size_t>(width_) * static_cast<size_t>(height_);
-    ring_.assign(total, make_rgba(13, 17, 23));
+    ring_.assign(total, make_rgba(20, 21, 24));
     db_ring_.assign(total, kEmptyDbSentinel);
     head_row_ = 0;
     filled_rows_ = 0;
@@ -115,7 +115,7 @@ void Waterfall::resize(int width, int height) {
         width_ = width;
         height_ = height;
         const size_t total = static_cast<size_t>(width_) * static_cast<size_t>(height_);
-        ring_.assign(total, make_rgba(13, 17, 23));
+        ring_.assign(total, make_rgba(20, 21, 24));
         db_ring_.assign(total, kEmptyDbSentinel);
         head_row_ = 0;
         filled_rows_ = 0;
@@ -131,7 +131,7 @@ void Waterfall::resize_preserving_history(int width, int height) {
         return;
     }
 
-    const uint32_t bg = make_rgba(13, 17, 23);
+    const uint32_t bg = make_rgba(20, 21, 24);
     const size_t next_total = static_cast<size_t>(width) * static_cast<size_t>(height);
     std::vector<uint32_t> next_ring(next_total, bg);
     std::vector<float> next_db(next_total, kEmptyDbSentinel);
@@ -183,7 +183,7 @@ void Waterfall::resize_preserving_history(int width, int height) {
 }
 
 void Waterfall::clear() {
-    std::fill(ring_.begin(), ring_.end(), make_rgba(13, 17, 23));
+    std::fill(ring_.begin(), ring_.end(), make_rgba(20, 21, 24));
     std::fill(db_ring_.begin(), db_ring_.end(), kEmptyDbSentinel);
     head_row_ = 0;
     filled_rows_ = 0;

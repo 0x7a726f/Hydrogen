@@ -49,10 +49,12 @@ private:
 
     uint64_t rng_state_ = 0x9E3779B97F4A7C15ULL;
 
-    // Phase accumulators & 21cm thermal H I line filter state
+    // Phase accumulators & 4-pole near-Gaussian 21cm thermal H I line filter state
     double hi_phase_ = 0.0;
     float hi_lp1_i_ = 0.0f, hi_lp1_q_ = 0.0f;
     float hi_lp2_i_ = 0.0f, hi_lp2_q_ = 0.0f;
+    float hi_lp3_i_ = 0.0f, hi_lp3_q_ = 0.0f;
+    float hi_lp4_i_ = 0.0f, hi_lp4_q_ = 0.0f;
     double ripple_phase_ = 0.0;
     double fm_phase_[8] = {0.0};
     double am_phase_ = 0.0;

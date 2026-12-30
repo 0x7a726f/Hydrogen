@@ -15,11 +15,22 @@ enum class WindowType {
 };
 
 enum class BaselineMethod {
+    Auto,           // Automatic skirt + H I support + blocked CV / whiteness model selection (default)
     ALS,            // Asymmetric Least Squares / Whittaker smoothing
     Poly,           // Iterative sigma-clipped high-order polynomial
     RippleFilter,   // Ripple-tuned Gaussian smoothed background
     SavitzkyGolay,  // Moment-preserving Savitzky-Golay passband filter
     StandingWave    // Coaxial standing-wave reflection sinusoid + continuum solver
+};
+
+enum class GpuBackendPreference {
+    Auto,           // CUDA -> D3D11 HW -> OpenCL HW -> CPU AVX2
+    Cuda,           // Force NVIDIA CUDA (falls back to CPU if unavailable)
+    D3D11,          // Force Direct3D 11 HW compute (Windows)
+    D3D11Warp,      // Allow Direct3D 11 WARP software compute (Windows CI/test)
+    OpenCL,         // Force OpenCL GPU compute
+    OpenCLAny,      // Allow OpenCL CPU/PoCL devices (Linux CI/test)
+    Cpu             // Disable GPU offload (CPU AVX2+FMA / KissFFT only)
 };
 
 enum class LineAnalysisMethod {
@@ -32,29 +43,99 @@ enum class LineAnalysisMethod {
     SpectralMoments  // Non-parametric Moment 0 / Moment 1 / Moment 2 + smoothed envelope
 };
 
+// Exact window bin-correlation factor F_corr = 1 + 2 * sum_{L>=1} rho(L)
+// accounting for 50% Welch overlap when enabled.
+inline double window_corr_factor(WindowType w, bool welch_overlap = true) {
+    if (welch_overlap) {
+        switch (w) {
+            case WindowType::Hann:           return 2.00000;
+            case WindowType::BlackmanHarris: return 2.76535;
+            case WindowType::Blackman:
+            default:                         return 2.36034;
+        }
+    }
+    switch (w) {
+        case WindowType::Hann:           return 1.94444;
+        case WindowType::BlackmanHarris: return 2.76322;
+        case WindowType::Blackman:
+        default:                         return 2.34807;
+    }
+}
+
+// Effective Welch 50% overlap variance-reduction factor G_Welch = 2 / (1 + 2*c(1)^2)
+// (SNR gain = sqrt(G_Welch) ~ 1.38x..1.41x; non-overlapping = 1.0)
+inline double window_welch_gain(WindowType w, bool welch_overlap = true) {
+    if (!welch_overlap) return 1.0;
+    switch (w) {
+        case WindowType::Hann:           return 1.89474;
+        case WindowType::BlackmanHarris: return 1.99436;
+        case WindowType::Blackman:
+        default:                         return 1.96842;
+    }
+}
+
+// Exact adjacent-bin power autocorrelation rho(lag) for lag >= 1
+inline double window_autocorr_lag(WindowType w, int lag, bool welch_overlap = true) {
+    if (lag <= 0) return 1.0;
+    if (lag >= 5) return 0.0;
+    switch (w) {
+        case WindowType::Hann:
+            if (lag == 1) return welch_overlap ? 0.4590 : 0.4444;
+            if (lag == 2) return welch_overlap ? 0.0395 : 0.0278;
+            return 0.0;
+        case WindowType::BlackmanHarris:
+            if (lag == 1) return 0.6661;
+            if (lag == 2) return 0.1929;
+            if (lag == 3) return 0.0227;
+            if (lag == 4) return 0.0010;
+            return 0.0;
+        case WindowType::Blackman:
+        default:
+            if (lag == 1) return 0.5728;
+            if (lag == 2) return 0.1024;
+            if (lag == 3) return 0.0049;
+            return 0.0;
+    }
+}
+
+// Window spectral mainlobe half-width in bins (for CW birdie & DC notch protection)
+inline int window_mainlobe_half_bins(WindowType w) {
+    switch (w) {
+        case WindowType::Hann:           return 2;
+        case WindowType::BlackmanHarris: return 4;
+        case WindowType::Blackman:
+        default:                         return 3;
+    }
+}
+
 struct AstroConfig {
     // SDR & Hardware Settings
     double center_freq_hz = 1420.5e6;      // SDR LO Tuned Frequency (e.g. 1420.5 MHz)
     double sample_rate_hz = 2.4e6;         // SDR Sampling Rate (e.g. 2.4 MSPS)
     double system_temp_k = 100.0;          // Assumed system noise temperature (Kelvin)
     double spin_temp_k = DEFAULT_HI_SPIN_TEMP_K; // Assumed H I harmonic-mean spin temperature T_s (Kelvin)
+    double background_temp_k = CMB_TEMP_K; // Continuum sky background T_bg [K] (default T_CMB = 2.7255 K)
 
-    // DSP Settings
+    // DSP & Compute Settings
     int fft_size = 8192;                   // Number of FFT bins
     WindowType window = WindowType::Blackman;
     int chunk_blocks = 512;                // FFT blocks per streaming batch
     double waterfall_dt_s = 1.0;           // Integration time per waterfall row
     double max_duration_s = 0.0;           // 0.0 or negative = full observation
+    GpuBackendPreference gpu_backend = GpuBackendPreference::Auto;
 
     // DC Excision & RFI Settings
     double dc_clear_hz = 5000.0;           // Bandwidth around 0 Hz IF to clear (+/- 2.5 kHz)
     double rfi_threshold_mad = 4.5;        // Outlier detection threshold (MAD units)
 
     // Baseline Estimation Settings
-    BaselineMethod baseline_method = BaselineMethod::RippleFilter;
+    BaselineMethod baseline_method = BaselineMethod::Auto;
     LineAnalysisMethod line_method = LineAnalysisMethod::GaussianLS;
-    double passband_edge_fraction = 0.08;  // Minimum outer skirts fraction (8%)
-    bool auto_skirt_trim = true;           // Auto-detect steep IF filter roll-off skirts up to 22%
+    bool auto_hi_support = true;           // Automatically detect H I emission support in Auto mode
+    bool auto_use_reference = true;        // Automatically use sidecar/sibling OFF reference when valid
+    std::string reference_filepath;        // Optional explicit reference .cs16 or .bgcal.json path
+    double passband_edge_fraction = 0.08;  // Minimum outer skirts fraction (8% in manual modes)
+    bool auto_skirt_trim = true;           // Auto-detect steep IF filter roll-off skirts up to 30%
     double hi_protection_half_width_khz = 190.0; // Protection zone (+/- 190 kHz, ~40 km/s)
     double filter_smoothing_sigma_khz = 35.0;   // Gaussian/SG filter sigma in kHz
     double als_lambda = 200.0;             // Whittaker/ALS smoothness scale
@@ -68,7 +149,7 @@ struct AstroConfig {
     int standing_wave_max_components = 2;  // Max sinusoidal standing-wave modes (1..2)
     double standing_wave_min_period_mhz = 0.30; // Minimum standing-wave period [MHz]
     double detection_snr_threshold = 4.5;  // Matched-filter SNR threshold for confirmed H I detection
-    bool enable_welch_overlap = true;      // 50% Welch overlap in StreamingProcessor (~2x sensitivity)
+    bool enable_welch_overlap = true;      // 50% Welch overlap in StreamingProcessor (~1.4x SNR / ~1.97x variance reduction)
 
     // Output & Logging
     std::string output_dir = "output";
@@ -106,6 +187,7 @@ inline std::string window_type_to_string(WindowType w) {
 inline bool try_parse_baseline_method(const std::string& str, BaselineMethod& out) {
     std::string s = str;
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (s == "auto" || s == "automatic" || s == "smart" || s == "adaptive") { out = BaselineMethod::Auto; return true; }
     if (s == "als" || s == "whittaker") { out = BaselineMethod::ALS; return true; }
     if (s == "poly" || s == "polynomial" || s == "chebyshev") { out = BaselineMethod::Poly; return true; }
     if (s == "savgol" || s == "savitzky_golay" || s == "savitzky-golay" || s == "sg") { out = BaselineMethod::SavitzkyGolay; return true; }
@@ -115,13 +197,14 @@ inline bool try_parse_baseline_method(const std::string& str, BaselineMethod& ou
 }
 
 inline BaselineMethod parse_baseline_method(const std::string& str) {
-    BaselineMethod m = BaselineMethod::RippleFilter;
+    BaselineMethod m = BaselineMethod::Auto;
     try_parse_baseline_method(str, m);
     return m;
 }
 
 inline std::string baseline_method_to_string(BaselineMethod m) {
     switch (m) {
+        case BaselineMethod::Auto:          return "auto";
         case BaselineMethod::ALS:           return "als";
         case BaselineMethod::Poly:          return "poly";
         case BaselineMethod::SavitzkyGolay: return "savitzky_golay";
@@ -132,11 +215,38 @@ inline std::string baseline_method_to_string(BaselineMethod m) {
 
 inline std::string baseline_method_display_name(BaselineMethod m) {
     switch (m) {
-        case BaselineMethod::ALS:           return "Whittaker / ALS (Quintic)";
-        case BaselineMethod::Poly:          return "Chebyshev Polynomial (QR)";
-        case BaselineMethod::SavitzkyGolay: return "Savitzky-Golay (Degree-4)";
-        case BaselineMethod::StandingWave:  return "Standing-Wave Reflection Solver";
-        default:                            return "Ripple Filter (Inpainted)";
+        case BaselineMethod::Auto:          return "Auto (Adaptive)";
+        case BaselineMethod::ALS:           return "Whittaker / ALS";
+        case BaselineMethod::Poly:          return "Polynomial (Chebyshev)";
+        case BaselineMethod::SavitzkyGolay: return "Savitzky-Golay";
+        case BaselineMethod::StandingWave:  return "Standing-Wave Model";
+        default:                            return "Ripple Filter";
+    }
+}
+
+// Strict & lenient GpuBackendPreference helpers
+inline bool try_parse_gpu_backend(const std::string& str, GpuBackendPreference& out) {
+    std::string s = str;
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (s == "auto") { out = GpuBackendPreference::Auto; return true; }
+    if (s == "cuda" || s == "nvidia") { out = GpuBackendPreference::Cuda; return true; }
+    if (s == "d3d11" || s == "dx11" || s == "directx") { out = GpuBackendPreference::D3D11; return true; }
+    if (s == "d3d11_warp" || s == "warp") { out = GpuBackendPreference::D3D11Warp; return true; }
+    if (s == "opencl" || s == "cl") { out = GpuBackendPreference::OpenCL; return true; }
+    if (s == "opencl_any" || s == "pocl") { out = GpuBackendPreference::OpenCLAny; return true; }
+    if (s == "cpu" || s == "off" || s == "none") { out = GpuBackendPreference::Cpu; return true; }
+    return false;
+}
+
+inline std::string gpu_backend_pref_to_string(GpuBackendPreference p) {
+    switch (p) {
+        case GpuBackendPreference::Cuda:      return "cuda";
+        case GpuBackendPreference::D3D11:     return "d3d11";
+        case GpuBackendPreference::D3D11Warp: return "d3d11_warp";
+        case GpuBackendPreference::OpenCL:    return "opencl";
+        case GpuBackendPreference::OpenCLAny: return "opencl_any";
+        case GpuBackendPreference::Cpu:       return "cpu";
+        default:                              return "auto";
     }
 }
 

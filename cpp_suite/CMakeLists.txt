@@ -21,6 +21,10 @@ set(CORE_SOURCES
     src/cs16_writer.cpp
     src/waterfall.cpp
     src/sidecar_reader.cpp
+    src/gpu_compute.cpp
+    src/gpu_backend_cuda.cpp
+    src/gpu_backend_d3d11.cpp
+    src/gpu_backend_opencl.cpp
     src/streaming_processor.cpp
     src/dc_excision.cpp
     src/rfi_filter.cpp
@@ -71,6 +75,7 @@ if (WIN32)
         lib/imgui/imgui_tables.cpp
         lib/imgui/imgui_impl_win32.cpp
         lib/imgui/imgui_impl_dx11.cpp
+        src/gpu_waterfall_d3d11.cpp
         src/ui_record_panel.cpp
         src/ui_analyze_panel.cpp
         src/app_gui.cpp
@@ -122,3 +127,6 @@ add_astro_test(test_cli_commands tests/test_cli_commands.cpp)
 add_dependencies(test_cli_commands hydrogen_cli)
 add_astro_test(test_performance_stress tests/test_performance_stress.cpp)
 add_astro_test(test_dsp_optimizations tests/test_dsp_optimizations.cpp)
+add_astro_test(test_gpu_compute tests/test_gpu_compute.cpp)
+add_astro_test(test_qa_math_autobg tests/test_qa_math_autobg.cpp)
+add_dependencies(test_qa_math_autobg hydrogen_cli)

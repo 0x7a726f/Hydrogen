@@ -2,6 +2,7 @@
 #include "utf8_path.h"
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
@@ -234,6 +235,124 @@ static bool json_extract_bool(const std::string& content, const std::string& key
     return false;
 }
 
+static bool json_extract_object(const std::string& content, const std::string& key, std::string& out_obj) {
+    size_t p = find_json_value_start(content, key);
+    if (p == std::string::npos || p >= content.size() || content[p] != '{') return false;
+
+    const size_t n = content.size();
+    int depth = 0;
+    bool in_str = false;
+    for (size_t i = p; i < n; ++i) {
+        char c = content[i];
+        if (in_str) {
+            if (c == '\\' && i + 1 < n) {
+                ++i;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+        } else if (c == '{') {
+            ++depth;
+        } else if (c == '}') {
+            --depth;
+            if (depth == 0) {
+                out_obj = content.substr(p, i - p + 1);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool json_parse_strict_number_at(const std::string& content, size_t& pos, double& out_val) {
+    const size_t n = content.size();
+    size_t cur = pos;
+    if (cur < n && content[cur] == '-') ++cur;
+    if (cur >= n || !std::isdigit(static_cast<unsigned char>(content[cur]))) return false;
+
+    if (content[cur] == '0') {
+        ++cur;
+        if (cur < n && std::isdigit(static_cast<unsigned char>(content[cur]))) return false;
+    } else {
+        while (cur < n && std::isdigit(static_cast<unsigned char>(content[cur]))) ++cur;
+    }
+
+    if (cur < n && content[cur] == '.') {
+        ++cur;
+        if (cur >= n || !std::isdigit(static_cast<unsigned char>(content[cur]))) return false;
+        while (cur < n && std::isdigit(static_cast<unsigned char>(content[cur]))) ++cur;
+    }
+
+    if (cur < n && (content[cur] == 'e' || content[cur] == 'E')) {
+        ++cur;
+        if (cur < n && (content[cur] == '+' || content[cur] == '-')) ++cur;
+        if (cur >= n || !std::isdigit(static_cast<unsigned char>(content[cur]))) return false;
+        while (cur < n && std::isdigit(static_cast<unsigned char>(content[cur]))) ++cur;
+    }
+
+    const std::string token = content.substr(pos, cur - pos);
+    char* end = nullptr;
+    double val = std::strtod(token.c_str(), &end);
+    if (end != token.c_str() + token.size() || !std::isfinite(val)) {
+        return false;
+    }
+    pos = cur;
+    out_val = val;
+    return true;
+}
+
+static bool json_extract_positive_number_array(const std::string& content, const std::string& key,
+                                               std::vector<double>& out_vals) {
+    out_vals.clear();
+    size_t p = find_json_value_start(content, key);
+    if (p == std::string::npos || p >= content.size() || content[p] != '[') return false;
+
+    const size_t n = content.size();
+    ++p;
+    auto skip_ws = [&]() {
+        while (p < n && std::isspace(static_cast<unsigned char>(content[p]))) ++p;
+    };
+
+    skip_ws();
+    if (p < n && content[p] == ']') {
+        return false; // Empty array is not a valid gain curve
+    }
+
+    constexpr size_t kMaxArrayElems = 1u << 20;
+    while (p < n) {
+        skip_ws();
+        double val = 0.0;
+        if (!json_parse_strict_number_at(content, p, val) || !std::isfinite(val) || val <= 0.0) {
+            out_vals.clear();
+            return false;
+        }
+        out_vals.push_back(val);
+        if (out_vals.size() > kMaxArrayElems) {
+            out_vals.clear();
+            return false;
+        }
+        skip_ws();
+        if (p >= n) {
+            out_vals.clear();
+            return false;
+        }
+        if (content[p] == ',') {
+            ++p;
+            continue;
+        }
+        if (content[p] == ']') {
+            return !out_vals.empty();
+        }
+        out_vals.clear();
+        return false;
+    }
+    out_vals.clear();
+    return false;
+}
+
 bool SidecarReader::parse_json_sidecar(const std::string& json_path, ObservationMetadata& meta) {
     std::ifstream file(astro_fs::utf8_path(json_path));
     if (!file.is_open()) return false;
@@ -265,6 +384,11 @@ bool SidecarReader::parse_json_sidecar(const std::string& json_path, Observation
         meta.lo_offset_khz = val;
         has_data = true;
     }
+    if ((json_extract_number(content, "duration_seconds", val) ||
+         json_extract_number(content, "duration_s", val)) && val >= 0.0) {
+        meta.duration_s = val;
+        has_data = true;
+    }
     bool bval = false;
     if (json_extract_bool(content, "bias_tee", bval)) {
         meta.bias_tee = bval;
@@ -278,6 +402,43 @@ bool SidecarReader::parse_json_sidecar(const std::string& json_path, Observation
     if (json_extract_string(content, "timestamp", sval)) {
         meta.timestamp = sval;
         has_data = true;
+    }
+
+    // Parse optional "background_calibration" linkage object
+    std::string bg_obj;
+    if (json_extract_object(content, "background_calibration", bg_obj)) {
+        const std::filesystem::path parent_dir = astro_fs::utf8_path(json_path).parent_path();
+        auto resolve_rel = [&](const std::string& p_str) -> std::string {
+            if (p_str.empty()) return "";
+            std::filesystem::path rp = astro_fs::utf8_path(p_str);
+            if (rp.is_relative() && !parent_dir.empty()) {
+                rp = parent_dir / rp;
+            }
+            return astro_fs::path_to_utf8(rp);
+        };
+
+        std::string ref_spec, ref_cs16, ref_src;
+        if (json_extract_string(bg_obj, "ref_spectrum_file", ref_spec) && !ref_spec.empty()) {
+            meta.bg_ref_spectrum_path = resolve_rel(ref_spec);
+            meta.has_bg_ref = true;
+            has_data = true;
+        }
+        if ((json_extract_string(bg_obj, "ref_file", ref_cs16) ||
+             json_extract_string(bg_obj, "ref_cs16_file", ref_cs16)) && !ref_cs16.empty()) {
+            meta.bg_ref_cs16_path = resolve_rel(ref_cs16);
+            meta.has_bg_ref = true;
+            has_data = true;
+        }
+        double ref_fc = 0.0;
+        if (json_extract_number(bg_obj, "ref_center_freq_hz", ref_fc) && ref_fc > 0.0) {
+            meta.bg_ref_freq_hz = ref_fc;
+            has_data = true;
+        }
+        if ((json_extract_string(bg_obj, "source", ref_src) ||
+             json_extract_string(bg_obj, "mode", ref_src)) && !ref_src.empty()) {
+            meta.bg_ref_mode = ref_src;
+            has_data = true;
+        }
     }
 
     if (has_data) {
@@ -525,6 +686,16 @@ ObservationMetadata SidecarReader::parse(const std::string& cs16_path) {
         }
     }
 
+    // 4. Direct sibling <stem>.bgcal.json check if JSON did not already link a reference spectrum
+    if (meta.bg_ref_spectrum_path.empty()) {
+        std::filesystem::path bgcal_path = base_path;
+        bgcal_path += ".bgcal.json";
+        if (std::filesystem::exists(bgcal_path, ec) && !ec) {
+            meta.bg_ref_spectrum_path = astro_fs::path_to_utf8(bgcal_path);
+            meta.has_bg_ref = true;
+        }
+    }
+
     return meta;
 }
 
@@ -540,6 +711,223 @@ bool SidecarReader::apply_to_config(const ObservationMetadata& meta, AstroConfig
         applied = true;
     }
     return applied;
+}
+
+bool SidecarReader::load_bgcal_json(const std::string& path, HardwarePassbandReference& out_ref) {
+    out_ref = HardwarePassbandReference{};
+    if (path.empty()) return false;
+
+    std::ifstream file(astro_fs::utf8_path(path));
+    if (!file.is_open()) return false;
+
+    std::stringstream buffer;
+    buffer << file.rdbuf();
+    const std::string content = buffer.str();
+
+    std::vector<double> gain_vec;
+    if (!json_extract_positive_number_array(content, "norm_gain_linear", gain_vec)) {
+        return false;
+    }
+    if (gain_vec.size() < 16) {
+        return false;
+    }
+
+    double val = 0.0;
+    if (json_extract_number(content, "fft_size", val)) {
+        const long long declared_n = std::llround(val);
+        if (declared_n <= 0 || static_cast<size_t>(declared_n) != gain_vec.size()) {
+            return false;
+        }
+    }
+
+    out_ref.fft_size = static_cast<int>(gain_vec.size());
+    out_ref.norm_gain_linear = std::move(gain_vec);
+
+    std::string sval;
+    if (json_extract_string(content, "source", sval)) {
+        out_ref.source = parse_live_bg_source(sval);
+    }
+    if (json_extract_number(content, "ref_center_freq_hz", val) && val > 0.0) {
+        out_ref.ref_center_freq_hz = static_cast<uint64_t>(std::llround(val));
+    }
+    if (json_extract_number(content, "sample_rate_hz", val) && val > 0.0) {
+        out_ref.sample_rate_hz = static_cast<uint32_t>(std::llround(val));
+    }
+    if (json_extract_number(content, "gain_db", val)) {
+        out_ref.gain_db = static_cast<float>(val);
+    }
+    bool bval = false;
+    if (json_extract_bool(content, "auto_gain", bval)) {
+        out_ref.auto_gain = bval;
+    }
+    if (json_extract_bool(content, "bias_tee", bval)) {
+        out_ref.bias_tee = bval;
+    }
+    if (json_extract_number(content, "integration_s", val) && val >= 0.0) {
+        out_ref.integration_s = val;
+    }
+    if (json_extract_string(content, "timestamp", sval)) {
+        out_ref.timestamp_iso = sval;
+    }
+
+    out_ref.valid = true;
+    return true;
+}
+
+std::string SidecarReader::find_matching_reference_cs16(
+    const std::string& target_cs16,
+    const ObservationMetadata& meta
+) {
+    if (target_cs16.empty()) return "";
+
+    std::error_code ec;
+    const std::filesystem::path target_p = astro_fs::utf8_path(target_cs16);
+    std::filesystem::path dir = target_p.parent_path();
+    if (dir.empty()) dir = ".";
+    if (!std::filesystem::exists(dir, ec) || ec) return "";
+
+    std::error_code target_time_ec;
+    const auto target_mtime = std::filesystem::last_write_time(target_p, target_time_ec);
+
+    std::filesystem::directory_iterator it(
+        dir, std::filesystem::directory_options::skip_permission_denied, ec);
+    std::filesystem::directory_iterator end;
+    if (ec) return "";
+
+    std::string best_path;
+    double best_dt_s = 1e30;
+
+    for (; !ec && it != end; it.increment(ec)) {
+        const auto& entry = *it;
+        std::error_code f_ec;
+        if (!entry.is_regular_file(f_ec) || f_ec) continue;
+
+        // Check .cs16 extension (case-insensitive)
+        std::string ext = astro_fs::path_to_utf8(entry.path().extension());
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext != ".cs16") continue;
+
+        // Exclude target_cs16 itself
+        std::error_code eq_ec;
+        if (std::filesystem::equivalent(entry.path(), target_p, eq_ec) && !eq_ec) continue;
+
+        // Check reference filename convention: *_ref*, *_off*, *_cold*, *_bg*, *_load*
+        std::string stem_lower = astro_fs::path_to_utf8(entry.path().stem());
+        std::transform(stem_lower.begin(), stem_lower.end(), stem_lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const bool looks_like_ref =
+            (stem_lower.find("_ref") != std::string::npos) ||
+            (stem_lower.find("_off") != std::string::npos) ||
+            (stem_lower.find("_cold") != std::string::npos) ||
+            (stem_lower.find("_bg") != std::string::npos) ||
+            (stem_lower.find("_load") != std::string::npos);
+        if (!looks_like_ref) continue;
+
+        // Require mtime within +/- 30 minutes (1800 s) when both timestamps are readable
+        double abs_dt_s = 0.0;
+        if (!target_time_ec) {
+            std::error_code cand_time_ec;
+            const auto cand_mtime = entry.last_write_time(cand_time_ec);
+            if (!cand_time_ec) {
+                abs_dt_s = std::abs(std::chrono::duration<double>(cand_mtime - target_mtime).count());
+                if (abs_dt_s > 1800.0) continue;
+            }
+        }
+
+        const std::string cand_utf8 = astro_fs::path_to_utf8(entry.path());
+        const ObservationMetadata cand_meta = SidecarReader::parse(cand_utf8);
+
+        // Match sample_rate_hz (+/- 1 Hz)
+        if (meta.sample_rate_hz > 0.0) {
+            if (cand_meta.sample_rate_hz <= 0.0 ||
+                std::abs(cand_meta.sample_rate_hz - meta.sample_rate_hz) > 1.0) {
+                continue;
+            }
+        }
+
+        // Match gain_db (+/- 0.5 dB) when known for both
+        if (meta.has_gain && cand_meta.has_gain) {
+            if (std::abs(cand_meta.gain_db - meta.gain_db) > 0.5) {
+                continue;
+            }
+        }
+
+        // Match bias_tee when sidecar present on both
+        if (meta.found_sidecar && cand_meta.found_sidecar) {
+            if (cand_meta.bias_tee != meta.bias_tee) {
+                continue;
+            }
+        }
+
+        // Match device_name when non-empty on both
+        if (!meta.device_name.empty() && !cand_meta.device_name.empty()) {
+            if (cand_meta.device_name != meta.device_name) {
+                continue;
+            }
+        }
+
+        if (best_path.empty() || abs_dt_s < best_dt_s) {
+            best_dt_s = abs_dt_s;
+            best_path = cand_utf8;
+        }
+    }
+
+    return best_path;
+}
+
+std::vector<double> SidecarReader::resample_passband_gain(
+    const std::vector<double>& src_gain,
+    int target_nfft
+) {
+    if (target_nfft <= 0) return {};
+    const size_t dst_n = static_cast<size_t>(target_nfft);
+    std::vector<double> out(dst_n, 1.0);
+    if (src_gain.empty()) return out;
+
+    const int src_n = static_cast<int>(src_gain.size());
+    auto safe_at = [&](int idx) -> double {
+        const int clamped = std::clamp(idx, 0, src_n - 1);
+        const double v = src_gain[static_cast<size_t>(clamped)];
+        return (std::isfinite(v) && v > 1e-6) ? v : 1e-6;
+    };
+
+    if (src_n == 1) {
+        std::fill(out.begin(), out.end(), safe_at(0));
+        return out;
+    }
+    if (src_n == target_nfft) {
+        for (int k = 0; k < target_nfft; ++k) {
+            out[static_cast<size_t>(k)] = safe_at(k);
+        }
+        return out;
+    }
+
+    // FFT-shifted frequency alignment: bin k maps to u = k * (src_n / target_nfft)
+    // so DC (N/2) and -Fs/2 (bin 0) align identically across FFT sizes
+    const double scale = static_cast<double>(src_n) / static_cast<double>(target_nfft);
+    const double max_u = static_cast<double>(src_n - 1);
+    for (int k = 0; k < target_nfft; ++k) {
+        const double u = std::clamp(static_cast<double>(k) * scale, 0.0, max_u);
+        const int i1 = std::clamp(static_cast<int>(std::floor(u)), 0, src_n - 1);
+        const double t = u - static_cast<double>(i1);
+        const double t2 = t * t;
+        const double t3 = t2 * t;
+
+        const double y0 = safe_at(i1 - 1);
+        const double y1 = safe_at(i1);
+        const double y2 = safe_at(i1 + 1);
+        const double y3 = safe_at(i1 + 2);
+
+        const double v = 0.5 * (
+            (2.0 * y1) +
+            (-y0 + y2) * t +
+            (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2 +
+            (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3
+        );
+        out[static_cast<size_t>(k)] = (std::isfinite(v) && v > 1e-6) ? v : 1e-6;
+    }
+    return out;
 }
 
 std::vector<std::string> SidecarReader::scan_cs16_files(const std::vector<std::string>& search_paths) {

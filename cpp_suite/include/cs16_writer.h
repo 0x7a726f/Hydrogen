@@ -1,6 +1,7 @@
 #pragma once
 
 #include "constants.h"
+#include "background_ref.h"
 #include "lockfree_ringbuffer.h"
 #include <string>
 #include <vector>
@@ -19,7 +20,7 @@
 #endif
 
 struct RecordingStats {
-    std::string status;       // "IDLE" or "RECORDING"
+    std::string status;       // "Idle" or "Recording"
     std::string filename;
     std::string full_path;
     std::string size_str;
@@ -31,6 +32,7 @@ struct RecordingStats {
     uint64_t dropped_blocks = 0;
     double free_space_gb = 0.0;
     double elapsed_seconds = 0.0;
+    double max_duration_s = 0.0;
     bool io_error = false;
 };
 
@@ -51,7 +53,8 @@ public:
         float gain_db = 25.4f,
         bool bias_tee = false,
         const std::string& custom_filepath = "",
-        double max_duration_s = 0.0
+        double max_duration_s = 0.0,
+        const astro::HardwarePassbandReference* bg_ref = nullptr
     );
 
     bool stop_recording();
@@ -69,7 +72,8 @@ private:
     void writer_worker();
     void finalize_sidecars(double duration_s);
     void write_accompanied_txt(const std::string& txt_path, double duration_s);
-    void write_sidecar_json(const std::string& json_path, double duration_s);
+    void write_sidecar_json(const std::string& json_path, double duration_s, const std::string& bgcal_filename);
+    bool write_bgcal_json(const std::string& bgcal_path) const;
 
     std::string output_dir_;
     std::atomic<bool> is_recording_{false};
@@ -87,6 +91,7 @@ private:
     float gain_db_ = 25.4f;
     bool bias_tee_ = false;
     double max_duration_s_ = 0.0;
+    astro::HardwarePassbandReference attached_bg_ref_;
 
     std::chrono::steady_clock::time_point start_time_;
     std::atomic<uint64_t> bytes_written_{0};

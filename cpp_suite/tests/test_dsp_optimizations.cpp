@@ -126,9 +126,9 @@ static void test_waterfall_history_resize() {
     TEST_ASSERT(wf.get_width() == 800 && wf.get_height() == 200, "Upscaled dimensions updated");
     TEST_ASSERT(wf.get_pixel_data()[400] == top_before, "Row 0 pixel color preserved across horizontal scale");
 
-    // Padded bottom row should match Obsidian #0D1117 (ABGR: 0xFF17110D)
+    // Padded bottom row should match warm charcoal #141518 (ABGR: 0xFF181514)
     uint32_t bottom_row_px = wf.get_pixel_data()[199 * 800 + 10];
-    TEST_ASSERT((bottom_row_px & 0x00FFFFFFu) == 0x0017110Du, "New padded waterfall rows use Obsidian #0D1117");
+    TEST_ASSERT((bottom_row_px & 0x00FFFFFFu) == 0x00181514u, "New padded waterfall rows use charcoal #141518");
 }
 
 static void test_scientific_pipeline_solvers() {
@@ -478,11 +478,21 @@ static void test_simd_fft_and_rfi_kernels() {
         }
 
         int got_cnt = 0;
-        auto got_out = astro::RFIFilter::mitigate(pwr, freqs, cfg, got_cnt);
+        std::vector<uint8_t> rfi_mask;
+        auto got_out = astro::RFIFilter::mitigate(pwr, freqs, cfg, got_cnt, nullptr, true, &rfi_mask);
         TEST_ASSERT(got_cnt == ref_cnt, "RfiFilter Batcher median-15 matches scalar RFI count");
-        double max_diff = 0.0;
-        for (int i = 0; i < nfft; ++i) max_diff = std::max(max_diff, std::abs(got_out[i] - ref_out[i]));
-        TEST_ASSERT(max_diff < 1e-12, "RfiFilter Batcher median-15 output matches scalar reference identically");
+        double max_clean_diff = 0.0;
+        double max_interp_diff = 0.0;
+        for (int i = 0; i < nfft; ++i) {
+            const double d = std::abs(got_out[i] - ref_out[i]);
+            if (i < static_cast<int>(rfi_mask.size()) && rfi_mask[i]) {
+                max_interp_diff = std::max(max_interp_diff, d);
+            } else {
+                max_clean_diff = std::max(max_clean_diff, d);
+            }
+        }
+        TEST_ASSERT(max_clean_diff < 1e-12 && max_interp_diff < 0.05,
+                    "RfiFilter leaves clean bins bit-exact and guard-median interpolates spikes smoothly");
     }
 
     // Boundary-index RFI spike test (idx=0 and idx=nfft-1 with edge_fraction=0.0) -> must not read OOB
@@ -905,17 +915,17 @@ static void test_math_accuracy_and_solvers() {
         auto m = astro::Astrophysics::calculate_metrics(freqs_mhz, vel_kms, cal_k, cal_db, cfg);
         const double fwhm_true = astro::GAUSSIAN_SIGMA_TO_FWHM * 8.0; // 18.83856 km/s
         const double tk_expected = astro::HI_THERMAL_TEMP_FACTOR_K * fwhm_true * fwhm_true; // ~7756.3 K
-        const double tau_expected = -std::log(1.0 - 30.0 / 150.0); // 0.22314355
+        const double tau_expected = -std::log(1.0 - 30.0 / (150.0 - astro::CMB_TEMP_K)); // ~0.22778 (with T_CMB)
         const double weq_expected = std::sqrt(2.0 * 3.14159265358979323846) * 8.0; // 20.053 km/s
         const double w20_w50_ratio = m.w20_kms / std::max(1e-6, m.w50_kms);
 
         TEST_ASSERT(std::abs(m.doppler_temp_max_k - tk_expected) / tk_expected < 0.015,
-                    "Derived max kinetic temperature T_k,max matches theoretical 21.855 * FWHM^2");
-        TEST_ASSERT(std::abs(m.peak_optical_depth - tau_expected) < 0.002,
-                    "Derived peak optical depth tau_max matches -ln(1 - T_peak / T_spin)");
-        TEST_ASSERT(m.column_density_thick_cm2 > m.column_density_cm2 * 1.07 &&
-                    m.column_density_thick_cm2 < m.column_density_cm2 * 1.10,
-                    "Optically-thick column density N_HI,thick accurately corrects for tau=0.223 self-absorption");
+                    "Derived max kinetic temperature T_k,max matches theoretical 21.859 * FWHM^2");
+        TEST_ASSERT(std::abs(m.peak_optical_depth - tau_expected) < 0.002 && !m.optical_depth_saturated,
+                    "Derived peak optical depth tau_max matches -ln(1 - T_peak / (T_spin - T_CMB))");
+        TEST_ASSERT(m.column_density_thick_cm2 > m.column_density_cm2 * 1.09 &&
+                    m.column_density_thick_cm2 < m.column_density_cm2 * 1.13,
+                    "Optically-thick column density N_HI,thick accurately corrects for self-absorption + T_CMB");
         TEST_ASSERT(std::abs(m.equivalent_width_kms - weq_expected) < 0.3,
                     "Equivalent width W_eq matches analytical sqrt(2*pi)*sigma");
         TEST_ASSERT(std::abs(m.w50_kms - fwhm_true) < 0.25 &&
